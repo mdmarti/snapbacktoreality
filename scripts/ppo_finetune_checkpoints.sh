@@ -3,7 +3,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=12
-#SBATCH --mem=32GB
+#SBATCH --mem=64GB
 #SBATCH --time=24:00:00
 #SBATCH --account=torch_pr_467_general
 #SBATCH --mail-user=mdm9734@nyu.edu
@@ -58,9 +58,11 @@ module purge
 
 root="/scratch/mdm9734/snapbacktoreality"
 dreamer="${1:-}"
+echo $dreamer
 seed="${SLURM_ARRAY_TASK_ID:-0}"
 dreamer="${dreamer//\{seed\}/$seed}"
-out="${2:-/scratch/mdm9734/ppo_ckpt_sweep/${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID}}}/seed${seed}"
+echo $dreamer
+out="${2:-/scratch/mdm9734/ppo_ckpt_sweep/${SLURM_ARRAY_TASK_ID:-${SLURM_JOB_ID}}}/seed${seed}"
 platform="${PLATFORM:-cuda}"
 configs="${CONFIGS:-crafter}"
 extra="${EXTRA_CONFIGS:-}"
@@ -70,7 +72,7 @@ keep_ckpts="${KEEP_CKPTS:-10}"
 ppo_envs="${PPO_ENVS:-16}"
 ppo_flags="${PPO_FLAGS:-}"
 
-OVERLAY="/scratch/mdm9734/overlay_copies_gpu/scene-torch-overlay-gpu-${SLURM_ARRAY_JOB_ID}.ext3"
+OVERLAY="/scratch/mdm9734/overlay_copies_dreamer/scene-torch-overlay-gpu-dreamer-${SLURM_ARRAY_TASK_ID}.ext3"
 IMAGE="/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif"
 
 # Run a command inside the container with the project's python environment.
