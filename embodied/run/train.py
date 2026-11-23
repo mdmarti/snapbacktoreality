@@ -25,7 +25,12 @@ def train(make_agent, make_replay, make_env, make_stream, make_logger, args):
   should_train = elements.when.Ratio(args.train_ratio / batch_steps)
   should_log = embodied.LocalClock(args.log_every)
   should_report = embodied.LocalClock(args.report_every)
-  should_save = embodied.LocalClock(args.save_every)
+  if args.num_ckpts:
+    # Step-based: num_ckpts checkpoints spread evenly over the whole run.
+    should_save = elements.when.Every(
+        max(1, int(args.steps) // args.num_ckpts), initial=False)
+  else:
+    should_save = embodied.LocalClock(args.save_every)
 
   @elements.timer.section('logfn')
   def logfn(tran, worker):

@@ -21,12 +21,12 @@
 # Runs as a job array, one task per seed (default 5 seeds: 0-4). The array
 # index is used as the seed for both stages. Override the seeds at submit time,
 # e.g. sbatch --array=0-9 ... or --array=3,7. Each seed gets its own directory
-# outdir/seed<N>/.
+# outdir/<N>/seed<N>/.
 #
 # With dreamer_dir (a trained run's logdir containing ckpt/ and config.yaml, or
 # its ckpt/ directory), stage 1 is skipped and that run is used. Without it,
-# stage 1 trains DreamerV3 into outdir/seed<N>/dreamer first. PPO results go
-# to outdir/seed<N>/ppo/<checkpoint name>/. A trained dreamer_dir is shared by
+# stage 1 trains DreamerV3 into outdir/<N>/seed<N>/dreamer first. PPO results go
+# to outdir/<N>/seed<N>/ppo/<checkpoint name>/. A trained dreamer_dir is shared by
 # all seeds (only PPO varies) unless it contains "{seed}", which is replaced by
 # the seed, e.g. /scratch/mdm9734/runs/seed{seed}/dreamer. Pass "" as dreamer_dir to train while still
 # giving an outdir.
@@ -36,9 +36,13 @@
 #   CONFIGS         config blocks for stage 1 (default: crafter)
 #   EXTRA_CONFIGS   extra config blocks appended after CONFIGS, e.g. "size12m"
 #                   or "debug" for a quick smoke test
-#   DREAMER_STEPS   env steps for stage 1 (default: 1.1e6)
+#   DREAMER_STEPS   env steps for stage 1 (default: 3.5e5, about what fits in the
+#                   24h time limit at ~6 steps/s; 1.1e6 would not finish)
 #   SAVE_EVERY      seconds between stage 1 checkpoints (default: 900); the
 #                   gap between checkpoints is what each PPO run is sized to
+#   NUM_CKPTS       if set, save this many stage 1 checkpoints evenly spread
+#                   over DREAMER_STEPS (by env step, ignoring SAVE_EVERY).
+#                   KEEP_CKPTS is raised to at least this so none are deleted.
 #   KEEP_CKPTS      how many stage 1 checkpoints to retain (default: 10; Dreamer
 #                   alone keeps only 1). Each includes the replay buffer, so
 #                   they are large.
@@ -66,9 +70,11 @@ out="${2:-/scratch/mdm9734/ppo_ckpt_sweep/${SLURM_ARRAY_TASK_ID:-${SLURM_JOB_ID}
 platform="${PLATFORM:-cuda}"
 configs="${CONFIGS:-crafter}"
 extra="${EXTRA_CONFIGS:-}"
-dreamer_steps="${DREAMER_STEPS:-1.1e6}"
+dreamer_steps="${DREAMER_STEPS:-3.5e5}"
 save_every="${SAVE_EVERY:-900}"
 keep_ckpts="${KEEP_CKPTS:-10}"
+num_ckpts="${NUM_CKPTS:-0}"
+(( num_ckpts > keep_ckpts )) && keep_ckpts="$num_ckpts"
 ppo_envs="${PPO_ENVS:-16}"
 ppo_flags="${PPO_FLAGS:-}"
 
@@ -102,6 +108,7 @@ else
 		--run.steps "$dreamer_steps"
 		--run.save_every "$save_every"
 		--run.keep_ckpts "$keep_ckpts"
+		--run.num_ckpts "$num_ckpts"
 		--logger.outputs jsonl
 	)
 	RUN_STR="$root/dreamerv3/main.py ${DREAMER_ARGS[@]}"

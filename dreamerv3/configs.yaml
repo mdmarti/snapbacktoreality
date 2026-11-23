@@ -52,6 +52,7 @@ defaults:
     log_every: 120
     report_every: 300
     save_every: 900
+    num_ckpts: 0  # if > 0, save this many checkpoints evenly over run.steps (ignores save_every); set keep_ckpts >= this
     keep_ckpts: 1
     envs: 16
     eval_envs: 4
