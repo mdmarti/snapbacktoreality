@@ -1,11 +1,17 @@
-"""PPO fine-tune every checkpoint of a DreamerV3 run for one checkpoint interval.
+"""PPO fine-tune every checkpoint of a DreamerV3 run up to the run's total steps.
 
 Takes a DreamerV3 run directory (the logdir containing `ckpt/` and, ideally,
-`config.yaml`) or its `ckpt/` directory. Checkpoints are named
-`<timestamp>-<step>`. For each one, oldest first, the frozen world model, value
-head and initial policy are loaded, and the policy is fine-tuned with PPO for
-about as many environment steps as lie between that checkpoint and the next
-one. The last checkpoint has no successor, so it reuses the previous interval.
+`config.yaml`) or its `ckpt/` directory. For each checkpoint, oldest first, the
+frozen world model, value head and initial policy are loaded, and the policy is
+fine-tuned with PPO for the environment steps the Dreamer run still had to go
+after that checkpoint: total - checkpoint step. So Dreamer at its final step
+and "checkpoint + PPO" have both seen the same total number of environment
+steps, which makes them directly comparable. A checkpoint at step 100k of a
+350k-step run gets a 250k-step PPO run, and one at 300k gets 50k.
+
+The total is --total_steps if given, otherwise the last step logged by the
+Dreamer run (scores.jsonl / metrics.jsonl), or the last checkpoint's step if
+that is larger. Checkpoints at or past the total are skipped.
 
 Each fine-tuned model is written to its own directory:
 
@@ -31,6 +37,7 @@ have a `done` marker in <out> are skipped, so an interrupted sweep can resume.
 
 import argparse
 import gc
+import json
 import pathlib
 import pickle
 import sys
@@ -74,23 +81,47 @@ def list_checkpoints(directory):
   return found
 
 
-def interval_steps(ckpts):
-  """Env steps from each checkpoint to the next; the last reuses the prior."""
-  steps = [b[0] - a[0] for a, b in zip(ckpts[:-1], ckpts[1:])]
-  steps.append(steps[-1] if steps else 0)
-  return steps
+def logged_total_steps(dreamer):
+  """Largest step in the Dreamer run's scores.jsonl / metrics.jsonl, or 0."""
+  best = 0
+  for base in (dreamer, dreamer.parent):
+    for name in ('scores.jsonl', 'metrics.jsonl'):
+      path = base / name
+      if not path.exists():
+        continue
+      for line in path.read().splitlines():
+        if line.strip():
+          try:
+            best = max(best, int(json.loads(line).get('step', 0)))
+          except ValueError:
+            pass
+      if best:
+        return best
+  return best
+
+
+def remaining_steps(ckpts, total):
+  """Env steps from each checkpoint to the end of the Dreamer run."""
+  return [max(0, total - step) for step, _ in ckpts]
 
 
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
   ap.add_argument('--dreamer', required=True, help='Dreamer run dir or ckpt dir')
   ap.add_argument('--out', required=True, help='Output directory')
+  ap.add_argument(
+      '--total_steps', type=float, default=None,
+      help='Total env steps of the Dreamer run; each PPO run lasts this minus '
+      "its checkpoint's step. Default: the last step the run logged.")
   args, other = ap.parse_known_args()
 
   dreamer = elements.Path(str(pathlib.Path(args.dreamer).expanduser()))
   out = elements.Path(str(pathlib.Path(args.out).expanduser()))
   ckpts = list_checkpoints(dreamer)
-  steps = interval_steps(ckpts)
+  total = int(args.total_steps) if args.total_steps else max(
+      logged_total_steps(dreamer), ckpts[-1][0])
+  steps = remaining_steps(ckpts, total)
+  print(f'Dreamer run total: {total} env steps')
 
   base = None
   cfgfile = dreamer / 'config.yaml'
@@ -102,7 +133,7 @@ def main():
 
   print(f'{len(ckpts)} checkpoints:')
   for (step, path), n in zip(ckpts, steps):
-    print(f'  {path.name}: fine-tune for ~{n} steps')
+    print(f'  {path.name}: fine-tune for ~{n} steps (to total {total})')
 
   for (step, path), n in zip(ckpts, steps):
     logdir = out / path.name
@@ -111,7 +142,7 @@ def main():
       print(f'Skipping {path.name}: already fine-tuned')
       continue
     if n <= 0:
-      print(f'Skipping {path.name}: only one checkpoint, no interval')
+      print(f'Skipping {path.name}: at the end of the Dreamer run')
       continue
 
     flags = ['--ckpt', str(path), '--logdir', str(logdir), *other]
@@ -123,9 +154,9 @@ def main():
       config = config.update(logger=dict(outputs=['jsonl']))
     per_iter = config.run.envs * config.batch_length
     iters = max(1, round(n / per_iter))
-    # Sync saves to the iteration count: save_every saves mid-run, and the
-    # final save at the end of run() is the model we keep.
-    config = config.update(ppo=dict(iters=iters))
+    # Save only at the end (save_every = iters): a mid-run save would make an
+    # interrupted run look finished and be skipped on resume.
+    config = config.update(ppo=dict(iters=iters, save_every=iters))
     print(f'=== {path.name}: {iters} iterations x {per_iter} steps '
           f'= {iters * per_iter} steps (target {n}) ===')
     ppo_finetune.run(config)

@@ -5,8 +5,8 @@
 #SBATCH --cpus-per-task=12
 #SBATCH --mem=32GB
 #SBATCH --time=24:00:00
-#SBATCH --account=torch_pr_467_general
-#SBATCH --mail-user=mdm9734@nyu.edu
+##SBATCH --account=<your-account>
+##SBATCH --mail-user=<your-email>
 #SBATCH --mail-type=NONE
 #SBATCH --gres=gpu:1
 #SBATCH --output=crafter_dreamer_ppo_%j.out
@@ -38,8 +38,15 @@
 
 module purge
 
-root="/scratch/mdm9734/snapbacktoreality"
-out="${1:-/scratch/mdm9734/crafter_dreamer_ppo/${SLURM_JOB_ID}}"
+# --- Cluster settings: edit for your site (SBATCH lines cannot use variables). ---
+# Set your Slurm account on the line above (or pass `sbatch --account=...`).
+# Environment overrides: SCRATCH_DIR (default /scratch/$USER), REPO_DIR (this
+# repo's location, default $SCRATCH_DIR/snapbacktoreality), OVERLAY (writable
+# singularity overlay with the python env at /ext3/env.sh), IMAGE (.sif image).
+
+scratch="${SCRATCH_DIR:-/scratch/$USER}"
+root="${REPO_DIR:-$scratch/snapbacktoreality}"
+out="${1:-$scratch/crafter_dreamer_ppo/${SLURM_JOB_ID}}"
 platform="${PLATFORM:-cuda}"
 extra="${EXTRA_CONFIGS:-}"
 dreamer_steps="${DREAMER_STEPS:-1.1e6}"
@@ -48,12 +55,12 @@ ppo_envs="${PPO_ENVS:-16}"
 ppo_flags="${PPO_FLAGS:-}"
 save_every="${SAVE_EVERY:-900}"
 
-OVERLAY="/scratch/mdm9734/overlay_copies_gpu/dreamer-overlay-gpu.ext3"
-IMAGE="/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif"
+OVERLAY="${OVERLAY:-$scratch/overlay_copies_gpu/dreamer-overlay-gpu.ext3}"
+IMAGE="${IMAGE:-/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif}"
 
 # Run a command inside the container with the project's python environment.
 run_in_container() {
-	singularity exec --nv --containall --fakeroot --cleanenv --bind=/scratch/mdm9734/trash:/tmp \
+	singularity exec --nv --containall --fakeroot --cleanenv --bind="$scratch/trash":/tmp \
 		--overlay "$OVERLAY":rw \
 		"$IMAGE" \
 		/bin/bash -c "source /ext3/env.sh; $*"
