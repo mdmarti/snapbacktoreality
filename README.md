@@ -1,12 +1,11 @@
 # Mastering Diverse Domains through World Models
 
-A reimplementation of [DreamerV3][paper], a scalable and general reinforcement
-learning algorithm that masters a wide range of applications with fixed
-hyperparameters.
 
-![DreamerV3 Tasks](https://user-images.githubusercontent.com/2111293/217647148-cbc522e2-61ad-4553-8e14-1ecdc8d9438b.gif)
+A fork of [DreamerV3][website], meant to test how much benefit we get from fine-tuning the policy, using experience in the world,
+on top of a fixed, imperfect internal model (a partially trained Dreamerv3 model).
 
-If you find this code useful, please reference in your paper:
+This code is built on the DreamerV3 reimplementation by Danijar Hafner. If you
+find it useful, please reference the original paper:
 
 ```
 @article{hafner2025dreamerv3,
@@ -19,74 +18,159 @@ If you find this code useful, please reference in your paper:
 }
 ```
 
-To learn more:
-
-- [Research paper][paper]
-- [Project website][website]
-- [Twitter summary][tweet]
-
-## DreamerV3
-
-DreamerV3 learns a world model from experiences and uses it to train an actor
-critic policy from imagined trajectories. The world model encodes sensory
-inputs into categorical representations and predicts future representations and
-rewards given actions.
-
-![DreamerV3 Method Diagram](https://user-images.githubusercontent.com/2111293/217355673-4abc0ce5-1a4b-4366-a08d-64754289d659.png)
-
-DreamerV3 masters a wide range of domains with a fixed set of hyperparameters,
-outperforming specialized methods. Removing the need for tuning reduces the
-amount of expert knowledge and computational resources needed to apply
-reinforcement learning.
-
-![DreamerV3 Benchmark Scores](https://github.com/danijar/dreamerv3/assets/2111293/0fe8f1cf-6970-41ea-9efc-e2e2477e7861)
-
-Due to its robustness, DreamerV3 shows favorable scaling properties. Notably,
-using larger models consistently increases not only its final performance but
-also its data-efficiency. Increasing the number of gradient steps further
-increases data efficiency.
-
-![DreamerV3 Scaling Behavior](https://user-images.githubusercontent.com/2111293/217356063-0cf06b17-89f0-4d5f-85a9-b583438c98dd.png)
-
-# Instructions
-
-The code has been tested on Linux and Mac and requires Python 3.11+.
-
-## Docker
-
-You can either use the provided `Dockerfile` that contains instructions or
-follow the manual instructions below.
+To learn more about DreamerV3: the [research paper][paper] and the
+[project website][website].
 
 ## Manual
 
 Install [JAX][jax] and then the other dependencies:
 
 ```sh
-pip install -U -r requirements.txt
+uv pip install -U -r requirements.txt
 ```
 
-Training script:
+Packages for each of the test environments must be installed additionally to use them, using, e.g.:
 
 ```sh
-python dreamerv3/main.py \
-  --logdir ~/logdir/dreamer/{timestamp} \
-  --configs crafter \
-  --run.train_ratio 32
+uv pip install crafter dm_control
 ```
 
-To reproduce results, train on the desired task using the corresponding config,
-such as `--configs atari --task atari_pong`.
-
-View results:
+Plotting needs `matplotlib` (and `numpy`), which are not in `requirements.txt`:
 
 ```sh
-pip install -U scope
-python -m scope.viewer --basedir ~/logdir --port 8000
+uv pip install matplotlib
 ```
 
-Scalar metrics are also writting as JSONL files.
+## Training
 
-# Tips
+### Train DreamerV3 (the base model)
+
+```sh
+python dreamerv3/main.py --logdir ~/logdir/dreamer --configs crafter
+```
+
+Pick the task with a config block (`crafter`, `dmc_proprio`, `dmc_vision`,
+`atari`, ...; see `dreamerv3/configs.yaml`), e.g. `--configs atari --task
+atari_pong`. Use `--run.steps` for the run length. By default checkpoints are saved
+every `--run.save_every` seconds and only the latest is kept
+(`--run.keep_ckpts`). To save `N` checkpoints evenly spread over the whole run
+by environment step instead (one every `run.steps / N` steps), use
+`--run.num_ckpts N`, and set `--run.keep_ckpts` to at least `N + 1` to keep
+them all (the extra one is the step-0 checkpoint). (The sweep scripts below do both for you.)
+
+### Fine-tune the policy with PPO
+
+`dreamerv3/ppo_finetune.py` loads a trained Dreamer checkpoint, freezes the
+world model and value head, and fine-tunes only the policy with PPO on the
+rewards the real environment returns:
+
+```sh
+python dreamerv3/ppo_finetune.py --ckpt ~/logdir/dreamer/ckpt \
+    --configs crafter --logdir ~/logdir/ppo --run.envs 16 --ppo.iters 500
+```
+
+The model flags (`--configs`, `--agent.*`) must match the ones used to train
+the checkpoint. Each iteration collects `batch_length` steps from each of
+`run.envs` environments, and `run.envs` must be a multiple of `--batch_size`.
+
+### Sweep every checkpoint, across seeds
+
+This is the main experiment: train Dreamer, then start PPO from each of its
+checkpoints and run it until the Dreamer run's total step count, so that
+"Dreamer at step T" and "checkpoint at step s + PPO for T - s steps" have seen
+the same number of environment steps. Two options are available for running this:
+a python script (`scripts/run_ppo_finetune_checkpoints.py`) and a SLURM
+script (`scripts/ppo_finetune_checkpoints.sh`).
+
+From the command line (no Slurm), running the seeds one after another:
+
+```sh
+python scripts/run_ppo_finetune_checkpoints.py --seeds 5 --out runs/sweep \
+    --configs crafter --dreamer_steps 3.5e5 --num_ckpts 10
+```
+
+Options: `--seeds N` and `--first_seed`, `--out`, `--configs`, `--extra_configs`
+(e.g. `size12m`), `--dreamer_steps` (the Dreamer run length and the step count
+every PPO run finishes at), `--num_ckpts` (default 10: one Dreamer checkpoint every
+`dreamer_steps / num_ckpts` steps, all kept, plus the untrained step-0
+checkpoint, so PPO also starts from the initial model),
+`--ppo_envs`, `--ppo_flags "--agent.opt.lr 1e-4 --ppo.clip 0.1"`, `--platform
+cpu`, and `--dry_run` to print the commands only. To reuse Dreamer runs you
+already trained, pass `--dreamer_dir '/path/seed{seed}/dreamer'` (`{seed}` is
+replaced by the seed) and set `--dreamer_steps` to what they were trained for.
+To check most elements are functioning as expected, 
+without running a full model, use `--extra_configs debug`.
+
+Re-running the same command with the same `--out` resumes: Dreamer continues
+from its latest checkpoint and finished PPO checkpoints are skipped. Use a new
+`--out` for a fresh experiment.
+
+On a Slurm cluster, `scripts/ppo_finetune_checkpoints.sh` does the same as a
+job array, one task per seed (default `--array=0-4`). Edit the cluster settings
+at the top of the script (account, `MOUNT_DIR`, singularity `OVERLAY` and
+`IMAGE`), then configure it with environment variables:
+
+```sh
+CONFIGS=dmc_proprio EXTRA_CONFIGS=size12m NUM_CKPTS=10 DREAMER_STEPS=3.5e5 \
+    sbatch --account=<your-account> scripts/ppo_finetune_checkpoints.sh
+```
+
+Variables: `CONFIGS`, `EXTRA_CONFIGS`, `DREAMER_STEPS`, `NUM_CKPTS`,
+`PPO_ENVS`, `PPO_FLAGS`, `PLATFORM`. The optional
+positional arguments are a trained `dreamer_dir` (may contain `{seed}`) and an
+output directory. Mind the job's time limit: pick `DREAMER_STEPS` that finishes
+in time, and note that each PPO run lasts `DREAMER_STEPS - checkpoint step`
+steps, so early checkpoints are expensive. `scripts/crafter_dreamer_then_ppo.sh`
+is a simpler single-run version (Dreamer, then PPO from its final checkpoint).
+
+Output layout, for seed `N`:
+
+```
+<out>/seed<N>/dreamer/                      Dreamer run: ckpt/, config.yaml, scores.jsonl, metrics.jsonl
+<out>/seed<N>/ppo/<checkpoint name>/        one PPO fine-tune per checkpoint (ckpt/, config.yaml, scores.jsonl, metrics.jsonl)
+```
+
+## View results
+
+All runs write scalar metrics as JSON lines (`metrics.jsonl`, and
+`scores.jsonl` for episode scores; the score key is `episode/score`).
+
+**Sweep plot** (Dreamer and each PPO branch, mean ± std across seeds):
+
+```sh
+python scripts/plot_ppo_sweep.py runs/sweep --smooth 5 --out sweep.png
+```
+
+The Dreamer curve is drawn once, and each PPO fine-tune is drawn starting at
+the Dreamer step of its checkpoint. The plot is clipped to the region where PPO
+ran. `--smooth` is the moving-average window in episodes (default 20; PPO runs
+are short, so a small value is better), `--band` the band width in standard
+deviations, and `--dreamer '/path/seed{seed}/dreamer'` points at Dreamer runs
+stored elsewhere. Leave out `--out` to open a window instead. Checkpoint steps
+are read from each Dreamer checkpoint's `step.pkl`; if that file is missing
+they are estimated from the PPO run lengths, with a warning.
+
+**Dreamer-only vs Dreamer-then-PPO** (single runs made by
+`scripts/crafter_dreamer_then_ppo.sh`):
+
+```sh
+python scripts/plot_dreamer_vs_ppo.py <dreamer_outdir> <ppo_outdir> --out plot.png
+```
+
+**Interactive HTML page of every logged metric** for one or more runs (smoothing
+slider, name filter, zoom, summary table; one self-contained file, up to 8
+runs overlaid):
+
+```sh
+python scripts/plot_metrics_html.py <logdir> [<logdir> ...] --out metrics.html
+```
+
+Training runs also write Scope summaries, which can be browsed live in the
+upstream viewer (`uv pip install -U scope`, then `python -m scope.viewer
+--basedir <logdir> --port 8000`). `scripts/jsonl_to_scope.py <metrics.jsonl> <outdir>` converts a
+JSONL file to Scope summaries.
+
+# Tips (retained from original repo)
 
 - All config options are listed in `dreamerv3/configs.yaml` and you can
   override them as flags from the command line.
@@ -112,12 +196,13 @@ Scalar metrics are also writting as JSONL files.
 
 # Disclaimer
 
-This repository contains a reimplementation of DreamerV3 based on the open
-source DreamerV2 code base. It is unrelated to Google or DeepMind. The
-implementation has been tested to reproduce the official results on a range of
-environments.
+This repository is a fork of a reimplementation of DreamerV3 based on the open
+source DreamerV2 code base. The upstream implementation is unrelated to Google
+or DeepMind and has been tested to reproduce the official results on a range of
+environments. The PPO fine-tuning code and scripts added in this fork have not
+been validated against any published results. The original code is released
+under the MIT license (see `LICENSE`).
 
 [jax]: https://github.com/google/jax#pip-installation-gpu-cuda
 [paper]: https://arxiv.org/pdf/2301.04104
 [website]: https://danijar.com/dreamerv3
-[tweet]: https://twitter.com/danijarh/status/1613161946223677441
