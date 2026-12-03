@@ -22,10 +22,17 @@ def main(argv=None):
 
   configs = elements.Path(folder / 'configs.yaml').read()
   configs = yaml.YAML(typ='safe').load(configs)
-  parsed, other = elements.Flags(configs=['defaults']).parse_known(argv)
+  parsed, other = elements.Flags(
+      configs=['defaults'], base='').parse_known(argv)
   config = elements.Config(configs['defaults'])
-  for name in parsed.configs:
-    config = config.update(configs[name])
+  if parsed.base:
+    # Start from a complete saved config (e.g. another run's config.yaml)
+    # instead of the --configs blocks. Keys it lacks keep their defaults.
+    saved = yaml.YAML(typ='safe').load(elements.Path(parsed.base).read())
+    config = config.update(saved)
+  else:
+    for name in parsed.configs:
+      config = config.update(configs[name])
   config = elements.Flags(config).parse(other)
   config = config.update(logdir=(
       config.logdir.format(timestamp=elements.timestamp())))
@@ -160,6 +167,9 @@ def make_logger(config):
       outputs.append(elements.logger.JSONLOutput(logdir, 'metrics.jsonl'))
       outputs.append(elements.logger.JSONLOutput(
           logdir, 'scores.jsonl', 'episode/score'))
+      if config.run.get('eval_every', 0):
+        outputs.append(elements.logger.JSONLOutput(
+            logdir, 'eval.jsonl', '^eval/'))
     elif output == 'tensorboard':
       outputs.append(elements.logger.TensorBoardOutput(
           logdir, config.logger.fps))

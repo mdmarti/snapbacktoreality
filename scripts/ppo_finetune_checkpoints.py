@@ -1,61 +1,74 @@
-"""PPO fine-tune every checkpoint of a DreamerV3 run up to the run's total steps.
+"""Branch every checkpoint of a DreamerV3 run into comparison arms.
 
-Takes a DreamerV3 run directory (the logdir containing `ckpt/` and, ideally,
-`config.yaml`) or its `ckpt/` directory. For each checkpoint, oldest first, the
-frozen world model, value head and initial policy are loaded, and the policy is
-fine-tuned with PPO for the environment steps the Dreamer run still had to go
-after that checkpoint: total - checkpoint step. So Dreamer at its final step
-and "checkpoint + PPO" have both seen the same total number of environment
-steps, which makes them directly comparable. A checkpoint at step 100k of a
-350k-step run gets a 250k-step PPO run, and one at 300k gets 50k.
+Tests whether training with experience from the real environment on top of an
+imperfect world model can match what improving the world model gives. Each
+selected Dreamer checkpoint (step s) is branched into arms that all run for the
+steps the Dreamer run had left, total - s, so every arm ends at the same total
+number of environment steps:
 
-The total is --total_steps if given, otherwise the last step logged by the
-Dreamer run (scores.jsonl / metrics.jsonl), or the last checkpoint's step if
-that is larger. Checkpoints at or past the total are skipped.
+  continue     A: keep training Dreamer (world model and actor-critic, with the
+               replay buffer as it was at the checkpoint) - improving the model
+  control      C: the checkpoint's own policy acting for the same steps with no
+               updates at all - shows what "nothing happens" looks like
+  ppo_critic   E: PPO on real rewards with the world model frozen, training the
+               policy and the value head
+  ppo          B: as ppo_critic but with the value head frozen (not a default)
 
-Each fine-tuned model is written to its own directory:
+Every arm is run `--replicates` times with different random seeds, and every arm
+is evaluated with the same protocol (embodied/run/evaluator.py): at the branch
+point, every --eval_every steps, and at the end, on --eval_episodes complete
+episodes in separate environments.
 
-  <out>/<checkpoint name>/
-    ckpt/          fine-tuned PPO checkpoint
-    metrics.jsonl  all metrics of that fine-tuning run
-    scores.jsonl   episode scores
-    config.yaml    the config used
+  python scripts/ppo_finetune_checkpoints.py \\
+    --dreamer ~/logdir/seed0/dreamer --out ~/logdir/seed0/branch \\
+    --seed 0 --replicates 3 --branch_steps 0 100000 200000 \\
+    --eval_every 10000 --eval_episodes 20 --platform cuda --run.envs 16
 
-Example:
+--dreamer is the Dreamer run's logdir: ckpt/ and config.yaml are needed, and for
+the `continue` arm also replay/. Results of one branch go to
+<out>/<checkpoint name>/<arm>/rep<R>/ (branch.json with what it is, eval.jsonl
+with its evaluations, config.yaml, metrics.jsonl, scores.jsonl, run.log).
+Branches that finished are skipped when re-running, so an interrupted sweep
+resumes; an unfinished branch is run again from scratch.
 
-  python scripts/ppo_finetune_checkpoints.py \
-    --dreamer ~/logdir/dreamer/20250101T000000 \
-    --out ~/logdir/ppo_sweep \
-    --run.envs 16 --jax.platform cuda
-
-Unrecognized flags (e.g. --ppo.epochs, --agent.opt.lr, --run.envs) are passed
-through to ppo_finetune. The model config is read from the Dreamer run's
-config.yaml, so model flags need not be repeated; if there is no config.yaml,
-pass --configs as for ppo_finetune.py. Fine-tuned checkpoints that already
-have a `done` marker in <out> are skipped, so an interrupted sweep can resume.
+Flags not recognized here go to the PPO arms (e.g. --run.envs 16 --agent.opt.lr
+1e-4 --ppo.epochs 8), which see the model settings of the Dreamer run's
+config.yaml. Use --dreamer_flags for flags of the `continue` arm only.
 """
 
 import argparse
-import gc
 import json
+import os
 import pathlib
 import pickle
+import shlex
+import shutil
+import subprocess
 import sys
+import time
 
 root = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(root))
 
-import elements
-import ruamel.yaml as yaml
-
-from dreamerv3 import ppo_finetune
+ARMS = {
+    'continue': 'A: continue Dreamer',
+    'control': 'C: no updates',
+    'ppo': 'B: PPO, frozen critic',
+    'ppo_critic': 'E: PPO, critic trained',
+}
+DEFAULT_ARMS = ('continue', 'control', 'ppo_critic')
+ARM_FLAGS = {  # Extra flags of the PPO arms.
+    'control': ['--ppo.learn', 'False'],
+    'ppo': [],
+    'ppo_critic': ['--ppo.critic', 'True'],
+}
 
 
 def checkpoint_step(path):
   """Env step of a checkpoint.
 
   Dreamer saves the step counter inside the checkpoint (`step.pkl`) and names
-  the folder only by timestamp; a `-<step>` suffix is used if present.
+  the folder by timestamp; a `-<step>` suffix is used if present.
   """
   if '-' in path.name:
     try:
@@ -67,7 +80,7 @@ def checkpoint_step(path):
 
 def list_checkpoints(directory):
   """Completed checkpoints as (step, path), sorted by step."""
-  directory = elements.Path(directory)
+  directory = pathlib.Path(directory)
   if (directory / 'ckpt').exists():
     directory = directory / 'ckpt'
   found = []
@@ -81,86 +94,269 @@ def list_checkpoints(directory):
   return found
 
 
-def logged_total_steps(dreamer):
+def logged_total_steps(logdir):
   """Largest step in the Dreamer run's scores.jsonl / metrics.jsonl, or 0."""
   best = 0
-  for base in (dreamer, dreamer.parent):
-    for name in ('scores.jsonl', 'metrics.jsonl'):
-      path = base / name
-      if not path.exists():
-        continue
-      for line in path.read().splitlines():
-        if line.strip():
-          try:
-            best = max(best, int(json.loads(line).get('step', 0)))
-          except ValueError:
-            pass
-      if best:
-        return best
+  for name in ('scores.jsonl', 'metrics.jsonl'):
+    path = logdir / name
+    if not path.exists():
+      continue
+    for line in path.read_text().splitlines():
+      if line.strip():
+        try:
+          best = max(best, int(json.loads(line).get('step', 0)))
+        except ValueError:
+          pass
+    if best:
+      return best
   return best
 
 
-def remaining_steps(ckpts, total):
-  """Env steps from each checkpoint to the end of the Dreamer run."""
-  return [max(0, total - step) for step, _ in ckpts]
+def select_branch_points(ckpts, steps):
+  """Checkpoints nearest to each requested step (all of them if none)."""
+  if not steps:
+    return ckpts
+  chosen = {}
+  for want in steps:
+    best = min(ckpts, key=lambda c: abs(c[0] - want))
+    chosen[best[1].name] = best
+  return sorted(chosen.values(), key=lambda c: (c[0], c[1].name))
+
+
+def branch_seed(trunk_seed, replicate):
+  return trunk_seed + 1000 * (replicate + 1)
+
+
+def link_or_copy(src, dst):
+  """Hard link when possible (instant, no extra space), else copy."""
+  try:
+    os.link(src, dst)
+  except OSError:
+    shutil.copy2(src, dst)
+
+
+def prepare_continuation(trunk, ckpt, branch):
+  """Makes `branch` look like the Dreamer run did at checkpoint `ckpt`.
+
+  Dreamer resumes from <logdir>/ckpt/latest and reloads its replay buffer from
+  <logdir>/replay (the checkpoint itself only holds parameters, optimizer state
+  and the step counter). The trunk's replay directory keeps growing, so only
+  the chunks that existed when the checkpoint was written are linked: chunk
+  file names start with their creation timestamp, the same format as the
+  checkpoint folder name. Files are never modified after they are written, so
+  hard links are safe.
+  """
+  replay = trunk / 'replay'
+  if not replay.is_dir():
+    raise FileNotFoundError(
+        f'The continue arm needs the Dreamer replay buffer, but {replay} does '
+        'not exist.')
+  (branch / 'ckpt').mkdir(parents=True)
+  shutil.copytree(
+      ckpt, branch / 'ckpt' / ckpt.name, copy_function=link_or_copy)
+  (branch / 'ckpt' / 'latest').write_text(ckpt.name)
+  stamp = ckpt.name.split('-')[0]
+  (branch / 'replay').mkdir()
+  count = 0
+  for chunk in replay.glob('*.npz'):
+    if chunk.name.split('-')[0] <= stamp:
+      link_or_copy(chunk, branch / 'replay' / chunk.name)
+      count += 1
+  return count
+
+
+def run_command(cmd, log, verbose):
+  """Runs cmd, writing its output to `log` (and the terminal if verbose)."""
+  env = dict(os.environ)
+  # DMC renders every step and needs a headless OpenGL backend.
+  env.setdefault('MUJOCO_GL', 'egl')
+  env.setdefault('PYOPENGL_PLATFORM', 'egl')
+  with open(log, 'w') as f:
+    f.write('$ ' + shlex.join(cmd) + '\n')
+    proc = subprocess.Popen(
+        cmd, cwd=root, env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in proc.stdout:
+      f.write(line)
+      if verbose:
+        sys.stdout.write(line)
+    return proc.wait()
+
+
+def tail(path, lines=15):
+  try:
+    return ''.join(path.read_text().splitlines(keepends=True)[-lines:])
+  except OSError:
+    return ''
 
 
 def main():
-  ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-  ap.add_argument('--dreamer', required=True, help='Dreamer run dir or ckpt dir')
+  ap = argparse.ArgumentParser(
+      description=__doc__.split('\n')[0],
+      formatter_class=argparse.RawDescriptionHelpFormatter,
+      epilog=__doc__.split('\n', 2)[2])
+  ap.add_argument('--dreamer', required=True, help='Dreamer run logdir')
   ap.add_argument('--out', required=True, help='Output directory')
-  ap.add_argument(
-      '--total_steps', type=float, default=None,
-      help='Total env steps of the Dreamer run; each PPO run lasts this minus '
-      "its checkpoint's step. Default: the last step the run logged.")
-  args, other = ap.parse_known_args()
+  ap.add_argument('--seed', type=int, default=0,
+                  help='seed of the Dreamer run; branch seeds derive from it')
+  ap.add_argument('--arms', nargs='+', default=list(DEFAULT_ARMS),
+                  choices=list(ARMS), help='arms to run (default: %(default)s)')
+  ap.add_argument('--replicates', type=int, default=1,
+                  help='runs per arm and checkpoint, with different seeds')
+  ap.add_argument('--branch_steps', type=float, nargs='+', default=None,
+                  help='branch from the checkpoints nearest to these steps '
+                  '(default: every checkpoint)')
+  ap.add_argument('--total_steps', type=float, default=None,
+                  help='Total env steps of the Dreamer run; every arm ends '
+                  'here. Default: the last step the run logged.')
+  ap.add_argument('--max_branch_steps', type=float, default=None,
+                  help='cap on the steps of one branch (after its checkpoint)')
+  ap.add_argument('--eval_every', type=float, default=10000,
+                  help='steps between evaluations (default 10000)')
+  ap.add_argument('--eval_episodes', type=int, default=20,
+                  help='episodes per evaluation (default 20)')
+  ap.add_argument('--eval_envs', type=int, default=4,
+                  help='parallel evaluation envs (default 4)')
+  ap.add_argument('--platform', default=None, help='jax platform for all arms')
+  ap.add_argument('--dreamer_flags', default='',
+                  help='extra flags for the continue arm only')
+  ap.add_argument('--keep_checkpoints', action='store_true',
+                  help='keep the PPO arms\' final checkpoints (large)')
+  ap.add_argument('--verbose', action='store_true',
+                  help='also print each branch\'s output (always in run.log)')
+  ap.add_argument('--dry_run', action='store_true',
+                  help='print the commands without running them')
+  args, ppo_flags = ap.parse_known_args()
 
-  dreamer = elements.Path(str(pathlib.Path(args.dreamer).expanduser()))
-  out = elements.Path(str(pathlib.Path(args.out).expanduser()))
+  dreamer = pathlib.Path(args.dreamer).expanduser().resolve()
+  if dreamer.name == 'ckpt':
+    dreamer = dreamer.parent
+  out = pathlib.Path(args.out).expanduser().resolve()
+  config_file = dreamer / 'config.yaml'
+  if not config_file.exists():
+    sys.exit(f'No config.yaml in {dreamer}: pass the Dreamer run logdir.')
+  if 'continue' in args.arms and not (dreamer / 'replay').is_dir():
+    sys.exit(
+        f'The continue arm needs the Dreamer replay buffer {dreamer}/replay, '
+        'which is missing. Copy it over, or drop that arm with --arms.')
+
   ckpts = list_checkpoints(dreamer)
   total = int(args.total_steps) if args.total_steps else max(
       logged_total_steps(dreamer), ckpts[-1][0])
-  steps = remaining_steps(ckpts, total)
-  print(f'Dreamer run total: {total} env steps')
+  points = select_branch_points(ckpts, args.branch_steps)
+  points = [(s, p) for s, p in points if total - s > 0]
+  eval_every = int(args.eval_every)
 
-  base = None
-  cfgfile = dreamer / 'config.yaml'
-  if not cfgfile.exists() and (dreamer.parent / 'config.yaml').exists():
-    cfgfile = dreamer.parent / 'config.yaml'
-  if cfgfile.exists():
-    base = yaml.YAML(typ='safe').load(cfgfile.read())
-    print('Model config from', cfgfile)
+  # Heavy imports only now, so --help is quick. Used to size the PPO runs.
+  from dreamerv3 import ppo_finetune
 
-  print(f'{len(ckpts)} checkpoints:')
-  for (step, path), n in zip(ckpts, steps):
-    print(f'  {path.name}: fine-tune for ~{n} steps (to total {total})')
+  common = ['--logger.outputs', 'jsonl']
+  if args.platform:
+    common += ['--jax.platform', args.platform]
+  evalflags = [
+      '--run.eval_every', str(eval_every),
+      '--run.eval_episodes', str(args.eval_episodes),
+      '--run.eval_envs', str(args.eval_envs)]
+  ppo_flags = [
+      *common, '--ppo.checkpoints', str(bool(args.keep_checkpoints)),
+      *evalflags, *ppo_flags]
 
-  for (step, path), n in zip(ckpts, steps):
-    logdir = out / path.name
-    if (logdir / 'ckpt').exists() and elements.Checkpoint(
-        logdir / 'ckpt').latest():
-      print(f'Skipping {path.name}: already fine-tuned')
+  print(f'Dreamer run: {dreamer}')
+  print(f'Total steps: {total}; {len(points)} branch points x '
+        f'{len(args.arms)} arms x {args.replicates} replicates')
+  # The size of a PPO iteration and its updates do not depend on the
+  # checkpoint, so the config is read once (--ckpt only has to be non-empty).
+  probe = ppo_finetune.parse_config([
+      '--base', str(config_file), '--ckpt', str(ckpts[0][1]),
+      '--logdir', str(out / 'probe'), *ppo_flags])
+  per_iter = probe.run.envs * probe.batch_length
+  updates_per_iter = probe.ppo.epochs * (probe.run.envs // probe.batch_size)
+  warmup = probe.agent.opt.warmup
+  jobs = []
+  for step, path in points:
+    budget = total - step
+    if args.max_branch_steps:
+      budget = min(budget, int(args.max_branch_steps))
+    iters = max(1, round(budget / per_iter))
+    for rep in range(args.replicates):
+      for arm in args.arms:
+        jobs.append(dict(
+            arm=arm, ckpt=path, ckpt_name=path.name, ckpt_step=step,
+            budget=budget, iters=iters, updates=iters * updates_per_iter,
+            replicate=rep, seed=branch_seed(args.seed, rep)))
+  fewest = min((j['updates'] for j in jobs if j['arm'] != 'continue'),
+               default=None)
+  if fewest is not None and warmup > fewest:
+    print(f'WARNING: agent.opt.warmup is {warmup} updates but the '
+          f'shortest PPO branch makes only {fewest}: the learning rate stays '
+          'in its warmup ramp and PPO barely moves. Consider '
+          '--agent.opt.warmup 0 (and a suitable --agent.opt.lr).')
+
+  failed = []
+  for n, job in enumerate(jobs, 1):
+    arm = job['arm']
+    branch = out / job['ckpt_name'] / arm / f"rep{job['replicate']}"
+    name = f"{job['ckpt_name']}/{arm}/rep{job['replicate']}"
+    meta_file = branch / 'branch.json'
+    if meta_file.exists() and json.loads(
+        meta_file.read_text()).get('status') == 'done':
+      print(f'[{n}/{len(jobs)}] {name}: done already, skipping')
       continue
-    if n <= 0:
-      print(f'Skipping {path.name}: at the end of the Dreamer run')
+
+    steps_goal = job['ckpt_step'] + job['budget']
+    if arm == 'continue':
+      cmd = [
+          sys.executable, str(root / 'dreamerv3' / 'main.py'),
+          '--base', str(config_file), '--logdir', str(branch),
+          '--seed', str(job['seed']), '--run.steps', str(steps_goal),
+          '--run.num_ckpts', '0', '--run.save_every', '0',
+          *common, *evalflags, *shlex.split(args.dreamer_flags)]
+    else:
+      cmd = [
+          sys.executable, str(root / 'dreamerv3' / 'ppo_finetune.py'),
+          '--base', str(config_file), '--ckpt', str(job['ckpt']),
+          '--logdir', str(branch), '--seed', str(job['seed']),
+          '--ppo.iters', str(job['iters']), *ARM_FLAGS[arm], *ppo_flags]
+    print(f'[{n}/{len(jobs)}] {name}: step {job["ckpt_step"]} -> '
+          f'{steps_goal}', flush=True)
+    if args.dry_run:
+      print('  $', shlex.join(cmd))
       continue
 
-    flags = ['--ckpt', str(path), '--logdir', str(logdir), *other]
-    # Parse once with a placeholder iteration count to learn the number of env
-    # steps per iteration (envs * batch_length), which depends on the flags.
-    config = ppo_finetune.parse_config(flags, base)
-    if base is not None and not any(
-        f.startswith('--logger.outputs') for f in other):
-      config = config.update(logger=dict(outputs=['jsonl']))
-    per_iter = config.run.envs * config.batch_length
-    iters = max(1, round(n / per_iter))
-    # Save only at the end (save_every = iters): a mid-run save would make an
-    # interrupted run look finished and be skipped on resume.
-    config = config.update(ppo=dict(iters=iters, save_every=iters))
-    print(f'=== {path.name}: {iters} iterations x {per_iter} steps '
-          f'= {iters * per_iter} steps (target {n}) ===')
-    ppo_finetune.run(config)
-    gc.collect()
+    if branch.exists():  # An earlier, unfinished attempt.
+      assert meta_file.exists(), f'Refusing to delete foreign directory {branch}'
+      shutil.rmtree(branch)
+    branch.mkdir(parents=True)
+    meta = dict(
+        arm=arm, description=ARMS[arm], checkpoint=job['ckpt_name'],
+        checkpoint_step=job['ckpt_step'], total_steps=steps_goal,
+        budget=job['budget'], replicate=job['replicate'], seed=job['seed'],
+        trunk_seed=args.seed, eval_every=eval_every,
+        eval_episodes=args.eval_episodes, eval_envs=args.eval_envs,
+        status='running', command=cmd)
+    meta_file.write_text(json.dumps(meta, indent=2))
+
+    start = time.time()
+    if arm == 'continue':
+      count = prepare_continuation(dreamer, job['ckpt'], branch)
+      print(f'  linked {count} replay chunks', flush=True)
+    code = run_command(cmd, branch / 'run.log', args.verbose)
+    meta['seconds'] = round(time.time() - start)
+    if code == 0:
+      meta['status'] = 'done'
+      if arm == 'continue':  # Only links of the Dreamer run's files.
+        shutil.rmtree(branch / 'replay', ignore_errors=True)
+        shutil.rmtree(branch / 'ckpt', ignore_errors=True)
+    else:
+      meta['status'] = f'failed ({code})'
+      failed.append(name)
+      print(f'  FAILED with exit code {code}; last output:\n'
+            + tail(branch / 'run.log'), flush=True)
+    meta_file.write_text(json.dumps(meta, indent=2))
+
+  if failed:
+    print('\nFailed branches:\n  ' + '\n  '.join(failed))
+    sys.exit(1)
 
 
 if __name__ == '__main__':

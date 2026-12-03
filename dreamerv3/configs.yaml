@@ -57,6 +57,8 @@ defaults:
     envs: 16
     eval_envs: 4
     eval_eps: 1
+    eval_every: 0  # if > 0, evaluate every this many env steps (and at the start and end); see embodied/run/evaluator.py
+    eval_episodes: 0  # episodes per evaluation, a multiple of eval_envs
     report_batches: 1
     from_checkpoint: ''
     episode_timeout: 180

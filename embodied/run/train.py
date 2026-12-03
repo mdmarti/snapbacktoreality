@@ -5,6 +5,8 @@ import elements
 import embodied
 import numpy as np
 
+from . import evaluator as evallib
+
 
 def train(make_agent, make_replay, make_env, make_stream, make_logger, args):
 
@@ -94,12 +96,25 @@ def train(make_agent, make_replay, make_env, make_stream, make_logger, args):
         agent=bind(agent.load, regex=args.from_checkpoint_regex)))
   cp.load_or_save()
 
+  # Shared evaluation (run.eval_every > 0): the same fixed protocol is used by
+  # every training loop, once at the starting step and then every eval_every
+  # steps after it, plus once at the end.
+  evaluator = evallib.make_evaluator(make_env, args, parallel=not args.debug)
+  if evaluator:
+    should_eval = evallib.EveryNSteps(args.eval_every, step)
+    last_eval = int(step)
+    evallib.log_evaluation(logger, evaluator, agent)
+
   print('Start training loop')
   policy = lambda *args: agent.policy(*args, mode='train')
   driver.reset(agent.init_policy)
   while step < args.steps:
 
     driver(policy, steps=10)
+
+    if evaluator and should_eval(step):
+      last_eval = int(step)
+      evallib.log_evaluation(logger, evaluator, agent)
 
     if should_report(step) and len(replay):
       agg = elements.Agg()
@@ -121,4 +136,8 @@ def train(make_agent, make_replay, make_env, make_stream, make_logger, args):
     if should_save(step):
       cp.save()
 
+  if evaluator:
+    if int(step) > last_eval:
+      evallib.log_evaluation(logger, evaluator, agent)
+    evaluator.close()
   logger.close()

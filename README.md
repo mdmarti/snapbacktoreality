@@ -61,8 +61,8 @@ them all (the extra one is the step-0 checkpoint). (The sweep scripts below do b
 ### Fine-tune the policy with PPO
 
 `dreamerv3/ppo_finetune.py` loads a trained Dreamer checkpoint, freezes the
-world model and value head, and fine-tunes only the policy with PPO on the
-rewards the real environment returns:
+world model, and fine-tunes with PPO on the rewards the real environment
+returns:
 
 ```sh
 python dreamerv3/ppo_finetune.py --ckpt ~/logdir/dreamer/ckpt \
@@ -70,40 +70,83 @@ python dreamerv3/ppo_finetune.py --ckpt ~/logdir/dreamer/ckpt \
 ```
 
 The model flags (`--configs`, `--agent.*`) must match the ones used to train
-the checkpoint. Each iteration collects `batch_length` steps from each of
+the checkpoint (or pass `--base <dreamer logdir>/config.yaml` to use that run's
+settings). Each iteration collects `batch_length` steps from each of
 `run.envs` environments, and `run.envs` must be a multiple of `--batch_size`.
+Variants: `--ppo.critic True` also trains the value head on the real returns,
+and `--ppo.learn False` updates nothing (the control below). The step counter
+continues from the checkpoint's step.
 
-### Sweep every checkpoint, across seeds
+Note `agent.opt.warmup` is 1000 updates by default, and PPO only makes
+`ppo.iters * ppo.epochs * run.envs / batch_size` updates, so a short run never
+leaves the learning rate warmup (the scripts print a warning). Pass
+`--agent.opt.warmup 0` (and tune `--agent.opt.lr`) for PPO.
 
-This is the main experiment: train Dreamer, then start PPO from each of its
-checkpoints and run it until the Dreamer run's total step count, so that
-"Dreamer at step T" and "checkpoint at step s + PPO for T - s steps" have seen
-the same number of environment steps. Two options are available for running this:
-a python script (`scripts/run_ppo_finetune_checkpoints.py`) and a SLURM
-script (`scripts/ppo_finetune_checkpoints.sh`).
+### The experiment: branch every checkpoint into arms
+
+The question is whether training with real experience on top of an imperfect
+world model can match what improving the world model gives, for fewer
+environment steps. Each Dreamer checkpoint (step `s`) is branched into arms
+that all run for the steps the Dreamer run had left, so every arm ends at the
+same total number of environment steps:
+
+| Arm | What it does |
+|---|---|
+| `continue` (A) | keep training Dreamer (world model and actor-critic) from the checkpoint, with its replay buffer: improving the world model |
+| `control` (C) | the checkpoint's own policy acting for the same steps, no updates at all: what "nothing happens" looks like |
+| `ppo_critic` (E) | PPO on real rewards with the world model frozen, training the policy and the value head |
+| `ppo` (B, optional) | as E but with the value head frozen |
+
+Each arm runs `--replicates` times with different random seeds, and **all arms
+are evaluated with the same protocol** (`embodied/run/evaluator.py`): at the
+branch point, every `--eval_every` steps, and at the end, on `--eval_episodes`
+complete episodes in separate evaluation environments, where every environment
+plays the same number of episodes (stopping at the first N finished episodes
+would favor short ones). Evaluation steps do not count as training experience.
+Evaluations go to `eval.jsonl` of each branch. The Dreamer arm uses the same
+evaluator through `--run.eval_every N --run.eval_episodes M` of
+`dreamerv3/main.py`.
+
+Two options are available for running this: a Python script
+(`scripts/run_ppo_finetune_checkpoints.py`) and a Slurm script
+(`scripts/ppo_finetune_checkpoints.sh`). Both train the Dreamer run first
+(unless you point them at trained runs) and then call
+`scripts/ppo_finetune_checkpoints.py`, which launches one process per branch.
 
 From the command line (no Slurm), running the seeds one after another:
 
 ```sh
 python scripts/run_ppo_finetune_checkpoints.py --seeds 5 --out runs/sweep \
-    --configs crafter --dreamer_steps 3.5e5 --num_ckpts 10
+    --configs crafter --dreamer_steps 3.5e5 --num_ckpts 10 \
+    --branch_steps 0 150000 300000 --replicates 3 \
+    --eval_every 10000 --eval_episodes 20 --ppo_flags "--agent.opt.warmup 0"
 ```
 
 Options: `--seeds N` and `--first_seed`, `--out`, `--configs`, `--extra_configs`
 (e.g. `size12m`), `--dreamer_steps` (the Dreamer run length and the step count
-every PPO run finishes at), `--num_ckpts` (default 10: one Dreamer checkpoint every
+every branch ends at), `--num_ckpts` (default 10: one Dreamer checkpoint every
 `dreamer_steps / num_ckpts` steps, all kept, plus the untrained step-0
-checkpoint, so PPO also starts from the initial model),
-`--ppo_envs`, `--ppo_flags "--agent.opt.lr 1e-4 --ppo.clip 0.1"`, `--platform
-cpu`, and `--dry_run` to print the commands only. To reuse Dreamer runs you
-already trained, pass `--dreamer_dir '/path/seed{seed}/dreamer'` (`{seed}` is
-replaced by the seed) and set `--dreamer_steps` to what they were trained for.
-To check most elements are functioning as expected, 
-without running a full model, use `--extra_configs debug`.
+checkpoint, so branches can also start from the initial model), `--arms`
+(default `continue control ppo_critic`), `--replicates`, `--branch_steps`
+(branch only from the checkpoints nearest to these steps; default: every
+checkpoint), `--max_branch_steps`, `--eval_every`, `--eval_episodes`,
+`--eval_envs`, `--ppo_envs`, `--ppo_flags` (PPO arms only), `--dreamer_flags`
+(continue arm only), `--platform cpu`, and `--dry_run` to print the commands
+only. To reuse Dreamer runs you already trained, pass `--dreamer_dir
+'/path/seed{seed}/dreamer'` (`{seed}` is replaced by the seed) and set
+`--dreamer_steps` to what they were trained for; the `continue` arm also needs
+each run's `replay/` folder next to its `ckpt/`. To check that the elements
+work without running a full model, use `--extra_configs debug` on a small
+number of steps.
+
+The cost is dominated by the `continue` arm, which trains Dreamer for
+`dreamer_steps - s` steps from each branch point (from step 0 it repeats the
+whole run), times arms times replicates times seeds. Choose a few branch points
+with `--branch_steps` instead of branching from every checkpoint.
 
 Re-running the same command with the same `--out` resumes: Dreamer continues
-from its latest checkpoint and finished PPO checkpoints are skipped. Use a new
-`--out` for a fresh experiment.
+from its latest checkpoint and finished branches are skipped (an unfinished
+branch is run again from scratch). Use a new `--out` for a fresh experiment.
 
 On a Slurm cluster, `scripts/ppo_finetune_checkpoints.sh` does the same as a
 job array, one task per seed (default `--array=0-4`). Edit the cluster settings
@@ -112,22 +155,26 @@ at the top of the script (account, `MOUNT_DIR`, singularity `OVERLAY` and
 
 ```sh
 CONFIGS=dmc_proprio EXTRA_CONFIGS=size12m NUM_CKPTS=10 DREAMER_STEPS=3.5e5 \
+    BRANCH_STEPS="0 150000 300000" REPLICATES=3 PPO_FLAGS="--agent.opt.warmup 0" \
     sbatch --account=<your-account> scripts/ppo_finetune_checkpoints.sh
 ```
 
-Variables: `CONFIGS`, `EXTRA_CONFIGS`, `DREAMER_STEPS`, `NUM_CKPTS`,
-`PPO_ENVS`, `PPO_FLAGS`, `PLATFORM`. The optional
-positional arguments are a trained `dreamer_dir` (may contain `{seed}`) and an
-output directory. Mind the job's time limit: pick `DREAMER_STEPS` that finishes
-in time, and note that each PPO run lasts `DREAMER_STEPS - checkpoint step`
-steps, so early checkpoints are expensive. `scripts/crafter_dreamer_then_ppo.sh`
-is a simpler single-run version (Dreamer, then PPO from its final checkpoint).
+Variables: `CONFIGS`, `EXTRA_CONFIGS`, `DREAMER_STEPS`, `NUM_CKPTS`, `ARMS`,
+`REPLICATES`, `BRANCH_STEPS`, `MAX_BRANCH_STEPS`, `EVAL_EVERY`,
+`EVAL_EPISODES`, `EVAL_ENVS`, `PPO_ENVS`, `PPO_FLAGS`, `DREAMER_FLAGS`,
+`PLATFORM`. The optional positional arguments are a trained `dreamer_dir` (may
+contain `{seed}`) and an output directory. Mind the job's time limit: pick
+`DREAMER_STEPS` that finishes in time, and split stage 2 over several
+submissions with `BRANCH_STEPS` or `ARMS` if needed (finished branches are
+skipped). `scripts/crafter_dreamer_then_ppo.sh` is a simpler single-run version
+(Dreamer, then PPO from its final checkpoint).
 
 Output layout, for seed `N`:
 
 ```
-<out>/seed<N>/dreamer/                      Dreamer run: ckpt/, config.yaml, scores.jsonl, metrics.jsonl
-<out>/seed<N>/ppo/<checkpoint name>/        one PPO fine-tune per checkpoint (ckpt/, config.yaml, scores.jsonl, metrics.jsonl)
+<out>/seed<N>/dreamer/                                  Dreamer run: ckpt/, replay/, config.yaml, scores.jsonl, metrics.jsonl
+<out>/seed<N>/branch/<checkpoint>/<arm>/rep<R>/         one branch: branch.json (what it is), eval.jsonl (evaluations),
+                                                        config.yaml, metrics.jsonl, scores.jsonl, run.log
 ```
 
 ## View results
@@ -135,20 +182,24 @@ Output layout, for seed `N`:
 All runs write scalar metrics as JSON lines (`metrics.jsonl`, and
 `scores.jsonl` for episode scores; the score key is `episode/score`).
 
-**Sweep plot** (Dreamer and each PPO branch, mean ± std across seeds):
+**Branch arms** (scores of every arm, mean over replicates, band across seeds):
 
 ```sh
-python scripts/plot_ppo_sweep.py runs/sweep --smooth 5 --out sweep.png
+python scripts/plot_branches.py runs/sweep --out branches.png
 ```
 
-The Dreamer curve is drawn once, and each PPO fine-tune is drawn starting at
-the Dreamer step of its checkpoint. The plot is clipped to the region where PPO
-ran. `--smooth` is the moving-average window in episodes (default 20; PPO runs
-are short, so a small value is better), `--band` the band width in standard
-deviations, and `--dreamer '/path/seed{seed}/dreamer'` points at Dreamer runs
-stored elsewhere. Leave out `--out` to open a window instead. Checkpoint steps
-are read from each Dreamer checkpoint's `step.pkl`; if that file is missing
-they are estimated from the PPO run lengths, with a warning.
+One panel per branch point shows the evaluation score of each arm against
+total environment steps, and the last panel shows the gain over the
+checkpoint's own score against the steps after the branch, averaged over
+branch points. The checkpoint's score is the mean of all arms' evaluations at
+the branch point, which are the same policy. A table of final scores and gains
+(mean ± s.e.m. over seeds) is printed. `--arms` restricts the arms, `--band`
+sets the band width in standard deviations, and `--columns` the panels per row.
+
+**Legacy sweep plot** (results of the earlier PPO-only sweep, in
+`<out>/seed<N>/ppo/<checkpoint>/`): `python scripts/plot_ppo_sweep.py <out>
+--smooth 5`. It plots training episode scores and does not apply to the arms
+above.
 
 **Dreamer-only vs Dreamer-then-PPO** (single runs made by
 `scripts/crafter_dreamer_then_ppo.sh`):

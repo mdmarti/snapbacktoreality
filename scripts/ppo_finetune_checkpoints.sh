@@ -13,8 +13,11 @@
 #SBATCH --output=ppo_ckpt_sweep_%A_%a.out
 #SBATCH --error=ppo_ckpt_sweep_%A_%a.err
 
-# Optionally train DreamerV3, then PPO fine-tune every checkpoint of it, each
-# for about one checkpoint interval (scripts/ppo_finetune_checkpoints.py).
+# Optionally train DreamerV3, then branch its checkpoints into the comparison
+# arms of scripts/ppo_finetune_checkpoints.py: A continue Dreamer, C no updates
+# (control), E PPO with the world model frozen and the critic trained. Each arm
+# runs from the checkpoint to DREAMER_STEPS, several times (REPLICATES), and all
+# are evaluated with the same protocol.
 #
 #   sbatch scripts/ppo_finetune_checkpoints.sh [dreamer_dir] [outdir]
 #
@@ -23,13 +26,13 @@
 # e.g. sbatch --array=0-9 ... or --array=3,7. Each seed gets its own directory
 # outdir/seed<N>/.
 #
-# With dreamer_dir (a trained run's logdir containing ckpt/ and config.yaml, or
-# its ckpt/ directory), stage 1 is skipped and that run is used. Without it,
-# stage 1 trains DreamerV3 into outdir/seed<N>/dreamer first. PPO results go
-# to outdir/seed<N>/ppo/<checkpoint name>/. A trained dreamer_dir is shared by
-# all seeds (only PPO varies) unless it contains "{seed}", which is replaced by
-# the seed, e.g. /mount_dir/<user>/runs/seed{seed}/dreamer. Pass "" as dreamer_dir to train while still
-# giving an outdir.
+# With dreamer_dir (a trained run's logdir containing ckpt/ and config.yaml, plus
+# replay/ for the continue arm), stage 1 is skipped and that run is used.
+# Without it, stage 1 trains DreamerV3 into outdir/seed<N>/dreamer first.
+# Branch results go to outdir/seed<N>/branch/<checkpoint name>/<arm>/rep<R>/. A
+# trained dreamer_dir is shared by all seeds unless it contains "{seed}", which
+# is replaced by the seed, e.g. /mount_dir/<user>/runs/seed{seed}/dreamer. Pass
+# "" as dreamer_dir to train while still giving an outdir.
 #
 # Environment variables (all optional; sbatch passes them through):
 #   PLATFORM        jax platform: cuda or cpu (default: cuda)
@@ -48,14 +51,32 @@
 #                   checkpoint includes the replay buffer, so they are large.
 #                   The last lands at the end of the run, so it has nothing
 #                   left for PPO and is skipped in stage 2.
-#   PPO_ENVS        parallel envs, multiple of the batch size (default: 16)
-#   PPO_FLAGS       extra flags for stage 2, e.g.
-#                   "--agent.opt.lr 1e-5 --ppo.clip 0.1". Model flags come
-#                   from the Dreamer run's config.yaml.
+#   ARMS            arms to run (default: "continue control ppo_critic"; also
+#                   "ppo" for PPO with the critic frozen)
+#   REPLICATES      runs per arm and checkpoint, with different seeds
+#                   (default: 1)
+#   BRANCH_STEPS    branch only from the checkpoints nearest to these steps,
+#                   e.g. "0 100000 200000" (default: every checkpoint). The
+#                   continue arm trains Dreamer for DREAMER_STEPS - s steps, so
+#                   branching from every checkpoint is expensive.
+#   MAX_BRANCH_STEPS  cap on the steps of one branch (default: none)
+#   EVAL_EVERY      steps between evaluations of every arm (default: 10000)
+#   EVAL_EPISODES   episodes per evaluation (default: 20)
+#   EVAL_ENVS       parallel evaluation envs (default: 4)
+#   PPO_ENVS        parallel envs of the PPO arms, multiple of the batch size
+#                   (default: 16)
+#   PPO_FLAGS       extra flags for the PPO arms, e.g.
+#                   "--agent.opt.lr 1e-4 --agent.opt.warmup 0 --ppo.epochs 8".
+#                   Model flags come from the Dreamer run's config.yaml. Note
+#                   agent.opt.warmup defaults to 1000 updates, longer than a
+#                   short PPO branch makes.
+#   DREAMER_FLAGS   extra flags for the continue arm only
 #
-# Re-submitting with the same outdir resumes stage 2: finished checkpoints are
+# Re-submitting with the same outdir resumes stage 2: finished branches are
 # skipped. Re-submit with the same dreamer_dir (the trained run) to do that
-# when stage 1 is finished.
+# when stage 1 is finished. Stage 2 is much heavier than stage 1 (every
+# branch runs to DREAMER_STEPS), so split it over several submissions with
+# BRANCH_STEPS or ARMS if it does not fit the time limit.
 #
 # e.g. sbatch scripts/ppo_finetune_checkpoints.sh   # train, then sweep
 #      sbatch scripts/ppo_finetune_checkpoints.sh /mount_dir/<user>/run/dreamer
@@ -64,17 +85,15 @@ module purge
 
 # --- Cluster settings: edit for your site (SBATCH lines cannot use variables). ---
 # Set your Slurm account on the line above (or pass `sbatch --account=...`).
-# Environment overrides: MOUNT_DIR (default /mount_dir/$USER), REPO_DIR (this
+# Environment overrides: MOUNT_DIR (default /scratch/$USER), REPO_DIR (this
 # repo's location, default $MOUNT_DIR/snapbacktoreality), OVERLAY (writable
 # singularity overlay with the python env at /ext3/env.sh), IMAGE (.sif image).
 
 mount_dir="${MOUNT_DIR:-/scratch/$USER}"
 root="${REPO_DIR:-$mount_dir/snapbacktoreality}"
 dreamer="${1:-}"
-echo $dreamer
 seed="${SLURM_ARRAY_TASK_ID:-0}"
-dreamer="${dreamer//$seed}"
-echo $dreamer
+dreamer="${dreamer//\{seed\}/$seed}"
 out="${2:-$mount_dir/ppo_ckpt_sweep}/seed${seed}"
 platform="${PLATFORM:-cuda}"
 configs="${CONFIGS:-crafter}"
@@ -85,8 +104,16 @@ if ! (( num_ckpts > 0 )); then
 	echo "NUM_CKPTS must be a positive integer (got: $num_ckpts)" >&2
 	exit 1
 fi
+arms="${ARMS:-continue control ppo_critic}"
+replicates="${REPLICATES:-1}"
+branch_steps="${BRANCH_STEPS:-}"
+max_branch_steps="${MAX_BRANCH_STEPS:-}"
+eval_every="${EVAL_EVERY:-10000}"
+eval_episodes="${EVAL_EPISODES:-20}"
+eval_envs="${EVAL_ENVS:-4}"
 ppo_envs="${PPO_ENVS:-16}"
 ppo_flags="${PPO_FLAGS:-}"
+dreamer_flags="${DREAMER_FLAGS:-}"
 
 OVERLAY="${OVERLAY:-$mount_dir/overlay_copies_dreamer/scene-torch-overlay-gpu-dreamer-${SLURM_ARRAY_TASK_ID}.ext3}"
 IMAGE="${IMAGE:-/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif}"
@@ -126,18 +153,27 @@ else
 	run_in_container python $RUN_STR
 fi
 
-echo "=== Stage 2: PPO fine-tune each checkpoint of $dreamer ==="
+echo "=== Stage 2: branch each checkpoint of $dreamer into arms: $arms ==="
 SWEEP_ARGS=(
 	--dreamer "$dreamer"
-	--out "$out/ppo"
+	--out "$out/branch"
 	--seed "$seed"
-	--jax.platform "$platform"
+	--platform "$platform"
+	--total_steps "$dreamer_steps"
+	--arms $arms
+	--replicates "$replicates"
+	${branch_steps:+--branch_steps $branch_steps}
+	${max_branch_steps:+--max_branch_steps "$max_branch_steps"}
+	--eval_every "$eval_every"
+	--eval_episodes "$eval_episodes"
+	--eval_envs "$eval_envs"
+	${dreamer_flags:+--dreamer_flags "$dreamer_flags"}
 	--run.envs "$ppo_envs"
 	--run.debug False
-	--total_steps "$dreamer_steps"
-	--logger.outputs jsonl
 	$ppo_flags
 )
-RUN_STR="$root/scripts/ppo_finetune_checkpoints.py ${SWEEP_ARGS[@]}"
+# printf %q keeps each argument intact (e.g. --dreamer_flags "--a 1 --b 2")
+# when the command is passed through the container's bash -c.
+RUN_STR=$(printf '%q ' "$root/scripts/ppo_finetune_checkpoints.py" "${SWEEP_ARGS[@]}")
 echo "$RUN_STR"
-run_in_container python $RUN_STR
+run_in_container python "$RUN_STR"

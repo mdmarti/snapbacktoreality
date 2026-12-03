@@ -1,12 +1,26 @@
 """Fine-tune the policy of a trained DreamerV3 agent with PPO on real rewards.
 
-Everything except the policy head is frozen: the encoder, RSSM, decoder, reward
-head, continue head and value head are loaded from a trained DreamerV3
-checkpoint and never updated. The agent acts in the real environment, the
-frozen world model turns the observation stream into recurrent latent features,
-and the policy is optimized with PPO on advantages computed from the rewards
-the environment actually returned (GAE, using the frozen value head as the
+By default everything except the policy head is frozen: the encoder, RSSM,
+decoder, reward head, continue head and value head are loaded from a trained
+DreamerV3 checkpoint and never updated. The agent acts in the real environment,
+the frozen world model turns the observation stream into recurrent latent
+features, and the policy is optimized with PPO on advantages computed from the
+rewards the environment actually returned (GAE, using the value head as the
 baseline). No imagined rollouts are used.
+
+Variants, selected with flags (used by scripts/ppo_finetune_checkpoints.py):
+
+  --ppo.critic True   also train the value head on the real GAE returns
+                      (the world model stays frozen)
+  --ppo.learn False   control: act and collect experience exactly as usual but
+                      never update anything, i.e. the checkpoint's own policy
+  --ppo.checkpoints False  do not write checkpoints (only the logs are kept)
+
+Evaluation: with --run.eval_every N --run.eval_episodes M the current policy is
+evaluated in separate environments at the start and every N env steps (see
+embodied/run/evaluator.py, the protocol shared with dreamerv3/main.py), and
+written to eval.jsonl. The step counter continues from the checkpoint's step,
+so logs of all variants and of continued Dreamer training share one axis.
 
 Example:
 
@@ -23,8 +37,6 @@ each PPO minibatch consists of `batch_size` environments.
 """
 
 import collections
-import importlib
-import os
 import pathlib
 import sys
 from functools import partial as bind
@@ -60,16 +72,18 @@ LOAD_REGEX = (
 
 
 class PPOAgent(dreamer.Agent):
-  """DreamerV3 agent whose train step is PPO on the policy head only."""
+  """DreamerV3 agent whose train step is PPO on the policy head (and, with
+  ppo.critic, the value head)."""
 
   def __init__(self, obs_space, act_space, config):
     super().__init__(obs_space, act_space, config)
     assert not config.replay_context, 'PPO fine-tuning needs replay_context=0'
     self.ppo = config.ppo
     # The optimizer holds all modules by default. Restricting it to the policy
-    # is what freezes the rest: the other parameters get no gradient and no
-    # update, and the value/slow-value targets are not touched at all.
-    self.modules = [self.pol]
+    # (and the value head with ppo.critic) is what freezes the rest: the other
+    # parameters get no gradient and no update, and the slow-value target is
+    # never updated.
+    self.modules = [self.pol] + ([self.val] if self.ppo.critic else [])
     self.opt.modules = self.modules
 
   @property
@@ -85,6 +99,7 @@ class PPOAgent(dreamer.Agent):
         'ppo_feat': elements.Space(np.float32, (size,)),
         'ppo_logp': elements.Space(np.float32),
         'ppo_adv': elements.Space(np.float32),
+        'ppo_ret': elements.Space(np.float32),
     }
 
   def policy(self, carry, obs, mode='train'):
@@ -147,6 +162,15 @@ class PPOAgent(dreamer.Agent):
         'ppo/approx_kl': sg(mean(ratio - 1 - logratio)),
         'ppo/entropy': sg(mean(ent)),
     }
+    if cfg.critic:
+      # Value head regression onto the real GAE returns, in the same
+      # normalized units as Dreamer's own value loss.
+      ret = sg(data['ppo_ret'])
+      voffset, vscale = self.valnorm(ret, True)
+      value_loss = f32(self.val(data['ppo_feat'], 2).loss(
+          sg((ret - voffset) / vscale)))
+      loss = loss + cfg.vf * mean(value_loss)
+      mets['ppo/value_loss'] = sg(mean(value_loss))
     return loss, mets
 
   def report(self, carry, data):
@@ -161,7 +185,9 @@ def make_agent(config):
   env.close()
   return PPOAgent(obs_space, act_space, elements.Config(
       **config.agent,
-      ppo=dict(clip=config.ppo.clip, ent=config.ppo.ent),
+      ppo=dict(
+          clip=config.ppo.clip, ent=config.ppo.ent,
+          critic=config.ppo.critic, vf=config.ppo.vf),
       logdir=config.logdir,
       seed=config.seed,
       jax=config.jax,
@@ -211,17 +237,20 @@ def gae(rew, last, term, val, gamma, lam):
 
 def parse_config(argv=None, base=None):
   """Build the PPO config from flags. `base` (a mapping, e.g. the config.yaml
-  saved by the Dreamer run) replaces the --configs blocks when given."""
+  saved by the Dreamer run) replaces the --configs blocks when given; the
+  --base flag does the same from a file. Keys it lacks keep their defaults."""
   configs = elements.Path(folder / 'configs.yaml').read()
   configs = yaml.YAML(typ='safe').load(configs)
   parsed, other = elements.Flags(
-      configs=['defaults'], ckpt='',
+      configs=['defaults'], ckpt='', base='',
       ppo=dict(
           iters=1000, epochs=4, clip=0.2, ent=3e-4, gamma=0.0, lam=0.95,
-          save_every=50),
+          save_every=50, learn=True, critic=False, vf=1.0, checkpoints=True),
   ).parse_known(argv)
+  if base is None and parsed.base:
+    base = yaml.YAML(typ='safe').load(elements.Path(parsed.base).read())
   if base is not None:
-    config = elements.Config(base)
+    config = elements.Config(configs['defaults']).update(base)
   else:
     config = elements.Config(configs['defaults'])
     for name in parsed.configs:
@@ -272,9 +301,22 @@ def run(config):
   cp.step = step
   cp.agent = agent
   source = resolve_checkpoint(config.ckpt)
-  print(f'Loading Dreamer checkpoint (frozen parts + policy): {source}')
+  print(f'Loading Dreamer checkpoint: {source}')
+  # The step counter continues from the checkpoint's step, so everything logged
+  # here is on the same total-env-steps axis as the Dreamer run it branches
+  # from.
   elements.checkpoint.load(source, dict(
-      agent=bind(agent.load, regex=LOAD_REGEX)))
+      agent=bind(agent.load, regex=LOAD_REGEX), step=step.load))
+  print(f'Branching at env step {int(step)}')
+  num_updates = (
+      config.ppo.iters * config.ppo.epochs * (args.envs // B)
+      if config.ppo.learn else 0)
+  if num_updates and config.agent.opt.warmup > num_updates:
+    print(
+        f'WARNING: agent.opt.warmup is {config.agent.opt.warmup} updates but '
+        f'this run makes only {num_updates}, so the learning rate never '
+        f'leaves its warmup ramp (peak {num_updates / config.agent.opt.warmup:.0%} '
+        'of agent.opt.lr). Set --agent.opt.warmup lower, e.g. 0.')
 
   episodes = collections.defaultdict(elements.Agg)
   fns = [bind(dmain.make_env, config, i) for i in range(args.envs)]
@@ -315,19 +357,29 @@ def run(config):
   policy = lambda *args: agent.policy(*args, mode='train')
   driver.reset(agent.init_policy)
 
+  evaluator = embodied.run.make_evaluator(
+      bind(dmain.make_env, config), args, parallel=not args.debug)
+  if evaluator:
+    embodied.run.log_evaluation(logger, evaluator, agent)
+
   print('Start PPO loop')
   try:
     _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
-          cp, make_batch, gamma)
+          cp, make_batch, gamma, evaluator)
   finally:
     driver.close()
+    evaluator and evaluator.close()
     logger.close()
 
 
 def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
-          cp, make_batch, gamma):
+          cp, make_batch, gamma, evaluator=None):
   args = config.run
   B, T = config.batch_size, config.batch_length
+  step = logger.step
+  if evaluator:
+    should_eval = embodied.run.EveryNSteps(args.eval_every, step)
+    last_eval = int(step)
   for it in range(config.ppo.iters):
     rounds = T + 1 - len(bufs[0])
     driver(policy, steps=rounds * args.envs)
@@ -344,12 +396,20 @@ def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
     valid = ~roll['is_last'][:, :T]
     mean, std = adv[valid].mean(), adv[valid].std()
     adv = np.where(valid, (adv - mean) / (std + 1e-8), 0.0)
+    # Steps without an action have meaningless returns; use the prediction so
+    # they cannot affect value statistics or targets.
+    ret = np.where(valid, ret, roll['ppo_val'][:, :T])
 
-    data = {k: roll[k][:, :T] for k in agent.spaces if k != 'ppo_adv'}
+    data = {
+        k: roll[k][:, :T] for k in agent.spaces
+        if k not in ('ppo_adv', 'ppo_ret')}
     data['ppo_adv'] = adv
+    data['ppo_ret'] = ret
     data = {k: np.asarray(v, agent.spaces[k].dtype) for k, v in data.items()}
 
-    for _ in range(config.ppo.epochs):
+    # With ppo.learn False nothing is updated (control: the checkpoint's own
+    # policy keeps acting).
+    for _ in range(config.ppo.epochs if config.ppo.learn else 0):
       perm = rng.permutation(args.envs)
       for start in range(0, args.envs, B):
         idx = perm[start: start + B]
@@ -369,10 +429,17 @@ def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
     }, prefix='ppo')
     logger.write()
 
-    if (it + 1) % config.ppo.save_every == 0:
+    if evaluator and should_eval(step):
+      last_eval = int(step)
+      embodied.run.log_evaluation(logger, evaluator, agent)
+
+    if config.ppo.checkpoints and (it + 1) % config.ppo.save_every == 0:
       cp.save()
 
-  cp.save()
+  if evaluator and int(step) > last_eval:
+    embodied.run.log_evaluation(logger, evaluator, agent)
+  if config.ppo.checkpoints:
+    cp.save()
 
 
 def f32np(x):
