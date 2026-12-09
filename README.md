@@ -72,7 +72,8 @@ python dreamerv3/ppo_finetune.py --ckpt ~/logdir/dreamer/ckpt \
 The model flags (`--configs`, `--agent.*`) must match the ones used to train
 the checkpoint (or pass `--base <dreamer logdir>/config.yaml` to use that run's
 settings). Each iteration collects `batch_length` steps from each of
-`run.envs` environments, and `run.envs` must be a multiple of `--batch_size`.
+`run.envs` environments, and `run.envs` must be a multiple of `--batch_size` (unless `--ppo.minibatch`
+is set).
 Variants: `--ppo.critic True` also trains the value head on the real returns,
 and `--ppo.learn False` updates nothing (the control below). The step counter
 continues from the checkpoint's step.

@@ -64,6 +64,7 @@
 #   EVAL_EPISODES   episodes per evaluation (default: 20)
 #   EVAL_ENVS       parallel evaluation envs (default: 4)
 #   PPO_ENVS        parallel envs of the PPO arms, multiple of the batch size
+#                   (unless --ppo.minibatch is set)
 #                   (default: 16)
 #   PARALLEL        branches run at the same time on the GPU (default: 1).
 #                   Most arms are bound by environment stepping, so one

@@ -32,7 +32,8 @@ Example:
 
 The model flags (--configs, --agent.*) must match the ones used for training
 the checkpoint. Each iteration collects `batch_length` steps from every one of
-`run.envs` environments, and `run.envs` must be a multiple of `batch_size`;
+`run.envs` environments, and `run.envs` must be a multiple of `batch_size`
+(unless `--ppo.minibatch` is set);
 each PPO minibatch consists of `batch_size` environments. With
 `--ppo.minibatch N` (a multiple of `batch_size`) it instead consists of N steps
 shuffled across all environments and time points (the loss only uses cached
@@ -286,9 +287,10 @@ def updates_per_epoch(config):
 def run(config):
   args = config.run
   B, T = config.batch_size, config.batch_length
-  assert args.envs % B == 0, (
-      f'run.envs ({args.envs}) must be a multiple of batch_size ({B})')
   mb = config.ppo.minibatch
+  assert mb or args.envs % B == 0, (
+      f'run.envs ({args.envs}) must be a multiple of batch_size ({B}) '
+      'unless ppo.minibatch is set')
   assert mb == 0 or (mb % B == 0 and mb <= args.envs * T), (
       f'ppo.minibatch ({mb}) must be 0, or a multiple of batch_size ({B}) '
       f'and at most run.envs * batch_length ({args.envs * T})')
