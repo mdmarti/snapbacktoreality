@@ -78,8 +78,11 @@ and `--ppo.learn False` updates nothing (the control below). The step counter
 continues from the checkpoint's step.
 
 Note `agent.opt.warmup` is 1000 updates by default, and PPO only makes
-`ppo.iters * ppo.epochs * run.envs / batch_size` updates, so a short run never
-leaves the learning rate warmup (the scripts print a warning). Pass
+`ppo.iters * ppo.epochs * run.envs / batch_size` updates (or `... * run.envs *
+batch_length / ppo.minibatch` with `--ppo.minibatch N`, which shuffles N steps
+across all envs and time points per minibatch instead of whole trajectories;
+default 0 = trajectories), so a short run never leaves the learning rate warmup
+(the scripts print a warning). Pass
 `--agent.opt.warmup 0` (and tune `--agent.opt.lr`) for PPO.
 
 ### The experiment: branch every checkpoint into arms

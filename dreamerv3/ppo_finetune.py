@@ -33,7 +33,10 @@ Example:
 The model flags (--configs, --agent.*) must match the ones used for training
 the checkpoint. Each iteration collects `batch_length` steps from every one of
 `run.envs` environments, and `run.envs` must be a multiple of `batch_size`;
-each PPO minibatch consists of `batch_size` environments.
+each PPO minibatch consists of `batch_size` environments. With
+`--ppo.minibatch N` (a multiple of `batch_size`) it instead consists of N steps
+shuffled across all environments and time points (the loss only uses cached
+latents, so no trajectory structure is needed).
 """
 
 import collections
@@ -245,7 +248,8 @@ def parse_config(argv=None, base=None):
       configs=['defaults'], ckpt='', base='',
       ppo=dict(
           iters=1000, epochs=4, clip=0.2, ent=3e-4, gamma=0.0, lam=0.95,
-          save_every=50, learn=True, critic=False, vf=1.0, checkpoints=True),
+          save_every=50, learn=True, critic=False, vf=1.0, checkpoints=True,
+          minibatch=0),
   ).parse_known(argv)
   if base is None and parsed.base:
     base = yaml.YAML(typ='safe').load(elements.Path(parsed.base).read())
@@ -270,11 +274,24 @@ def main(argv=None):
   run(parse_config(argv))
 
 
+def updates_per_epoch(config):
+  """Minibatches per PPO epoch: whole trajectories of `batch_size` envs, or,
+  with ppo.minibatch, that many shuffled steps (remainder dropped)."""
+  mb = config.ppo.minibatch
+  if mb:
+    return config.run.envs * config.batch_length // mb
+  return config.run.envs // config.batch_size
+
+
 def run(config):
   args = config.run
   B, T = config.batch_size, config.batch_length
   assert args.envs % B == 0, (
       f'run.envs ({args.envs}) must be a multiple of batch_size ({B})')
+  mb = config.ppo.minibatch
+  assert mb == 0 or (mb % B == 0 and mb <= args.envs * T), (
+      f'ppo.minibatch ({mb}) must be 0, or a multiple of batch_size ({B}) '
+      f'and at most run.envs * batch_length ({args.envs * T})')
   gamma = config.ppo.gamma or 1 - 1 / config.agent.horizon
 
   logdir = elements.Path(config.logdir)
@@ -309,7 +326,7 @@ def run(config):
       agent=bind(agent.load, regex=LOAD_REGEX), step=step.load))
   print(f'Branching at env step {int(step)}')
   num_updates = (
-      config.ppo.iters * config.ppo.epochs * (args.envs // B)
+      config.ppo.iters * config.ppo.epochs * updates_per_epoch(config)
       if config.ppo.learn else 0)
   if num_updates and config.agent.opt.warmup > num_updates:
     print(
@@ -409,7 +426,23 @@ def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
 
     # With ppo.learn False nothing is updated (control: the checkpoint's own
     # policy keeps acting).
+    # The loss only reads cached latents, so with ppo.minibatch the (env, time)
+    # points are shuffled freely. A minibatch is shaped (batch_size, mb /
+    # batch_size) only to fit the train step; its time axis has no meaning.
+    mb = config.ppo.minibatch
+    if mb:
+      flat = {k: v.reshape(-1, *v.shape[2:]) for k, v in data.items()}
     for _ in range(config.ppo.epochs if config.ppo.learn else 0):
+      if mb:
+        perm = rng.permutation(args.envs * T)
+        for start in range(0, len(perm) - mb + 1, mb):
+          idx = perm[start: start + mb]
+          batch = make_batch({
+              k: v[idx].reshape(B, mb // B, *v.shape[1:])
+              for k, v in flat.items()})
+          carry, _, mets = agent.train(carry, batch)
+          train_agg.add(mets, prefix='train')
+        continue
       perm = rng.permutation(args.envs)
       for start in range(0, args.envs, B):
         idx = perm[start: start + B]

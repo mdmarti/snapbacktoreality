@@ -37,6 +37,7 @@ config.yaml. Use --dreamer_flags for flags of the `continue` arm only.
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import pathlib
@@ -45,6 +46,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -217,6 +219,10 @@ def main():
                   help='episodes per evaluation (default 20)')
   ap.add_argument('--eval_envs', type=int, default=4,
                   help='parallel evaluation envs (default 4)')
+  ap.add_argument('--parallel', type=int, default=1,
+                  help='branches to run at the same time on the device '
+                  '(default 1); raises GPU utilisation, and turns off JAX '
+                  'memory preallocation so the runs can share the GPU')
   ap.add_argument('--platform', default=None, help='jax platform for all arms')
   ap.add_argument('--dreamer_flags', default='',
                   help='extra flags for the continue arm only')
@@ -251,6 +257,8 @@ def main():
   from dreamerv3 import ppo_finetune
 
   common = ['--logger.outputs', 'jsonl']
+  if args.parallel > 1:  # Preallocation would let one run take the GPU.
+    common += ['--jax.prealloc', 'False']
   if args.platform:
     common += ['--jax.platform', args.platform]
   evalflags = [
@@ -270,7 +278,7 @@ def main():
       '--base', str(config_file), '--ckpt', str(ckpts[0][1]),
       '--logdir', str(out / 'probe'), *ppo_flags])
   per_iter = probe.run.envs * probe.batch_length
-  updates_per_iter = probe.ppo.epochs * (probe.run.envs // probe.batch_size)
+  updates_per_iter = probe.ppo.epochs * ppo_finetune.updates_per_epoch(probe)
   warmup = probe.agent.opt.warmup
   jobs = []
   for step, path in points:
@@ -293,7 +301,9 @@ def main():
           '--agent.opt.warmup 0 (and a suitable --agent.opt.lr).')
 
   failed = []
-  for n, job in enumerate(jobs, 1):
+  lock = threading.Lock()
+
+  def run_job(n, job):
     arm = job['arm']
     branch = out / job['ckpt_name'] / arm / f"rep{job['replicate']}"
     name = f"{job['ckpt_name']}/{arm}/rep{job['replicate']}"
@@ -301,7 +311,7 @@ def main():
     if meta_file.exists() and json.loads(
         meta_file.read_text()).get('status') == 'done':
       print(f'[{n}/{len(jobs)}] {name}: done already, skipping')
-      continue
+      return
 
     steps_goal = job['ckpt_step'] + job['budget']
     if arm == 'continue':
@@ -321,7 +331,7 @@ def main():
           f'{steps_goal}', flush=True)
     if args.dry_run:
       print('  $', shlex.join(cmd))
-      continue
+      return
 
     if branch.exists():  # An earlier, unfinished attempt.
       assert meta_file.exists(), f'Refusing to delete foreign directory {branch}'
@@ -349,10 +359,15 @@ def main():
         shutil.rmtree(branch / 'ckpt', ignore_errors=True)
     else:
       meta['status'] = f'failed ({code})'
-      failed.append(name)
+      with lock:
+        failed.append(name)
       print(f'  FAILED with exit code {code}; last output:\n'
             + tail(branch / 'run.log'), flush=True)
     meta_file.write_text(json.dumps(meta, indent=2))
+
+  with concurrent.futures.ThreadPoolExecutor(max(1, args.parallel)) as pool:
+    for future in [pool.submit(run_job, n, j) for n, j in enumerate(jobs, 1)]:
+      future.result()
 
   if failed:
     print('\nFailed branches:\n  ' + '\n  '.join(failed))

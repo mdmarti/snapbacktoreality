@@ -65,8 +65,13 @@
 #   EVAL_ENVS       parallel evaluation envs (default: 4)
 #   PPO_ENVS        parallel envs of the PPO arms, multiple of the batch size
 #                   (default: 16)
+#   PARALLEL        branches run at the same time on the GPU (default: 1).
+#                   Most arms are bound by environment stepping, so one
+#                   branch leaves the GPU mostly idle; 3-4 raises utilisation.
+#                   Each branch needs its own CPU cores (--cpus-per-task).
 #   PPO_FLAGS       extra flags for the PPO arms, e.g.
-#                   "--agent.opt.lr 1e-4 --agent.opt.warmup 0 --ppo.epochs 8".
+#                   "--agent.opt.lr 1e-4 --agent.opt.warmup 0 --ppo.epochs 8". Add
+#                   "--ppo.minibatch 256" for shuffled step minibatches.
 #                   Model flags come from the Dreamer run's config.yaml. Note
 #                   agent.opt.warmup defaults to 1000 updates, longer than a
 #                   short PPO branch makes.
@@ -112,6 +117,7 @@ eval_every="${EVAL_EVERY:-10000}"
 eval_episodes="${EVAL_EPISODES:-20}"
 eval_envs="${EVAL_ENVS:-4}"
 ppo_envs="${PPO_ENVS:-16}"
+parallel="${PARALLEL:-1}"
 ppo_flags="${PPO_FLAGS:-}"
 dreamer_flags="${DREAMER_FLAGS:-}"
 
@@ -168,6 +174,7 @@ SWEEP_ARGS=(
 	--eval_episodes "$eval_episodes"
 	--eval_envs "$eval_envs"
 	${dreamer_flags:+--dreamer_flags "$dreamer_flags"}
+	--parallel "$parallel"
 	--run.envs "$ppo_envs"
 	--run.debug False
 	$ppo_flags
