@@ -263,6 +263,10 @@ def parse_config(argv=None, base=None):
   config = config.update(
       replay_context=0,
       logger=dict(filter='score|length|fps|ppo/|train/opt/loss'))
+  if parsed.ppo.minibatch:
+    # The train step is otherwise compiled ahead of time for (batch_size,
+    # batch_length) batches only, but minibatches are (batch_size, mb / batch_size).
+    config = config.update(jax=dict(precompile=False))
   config = elements.Config(**config, ppo=parsed.ppo, ckpt=parsed.ckpt)
   config = elements.Flags(config).parse(other)
   config = config.update(logdir=(
