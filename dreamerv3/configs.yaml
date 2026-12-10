@@ -80,6 +80,7 @@ defaults:
     train_devices: [0]
     mock_devices: 0
     prealloc: True
+    precompile: True
     jit: True
     debug: False
     expect_devices: 0
