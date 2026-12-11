@@ -396,6 +396,25 @@ class Agent(embodied.Agent):
         self.policy_params = internal.move(
             policy_params, self.policy_params_sharding)
 
+  def sync_policy(self):
+    """Copy the current training parameters to the acting copy now.
+
+    train() normally does this lazily (a snapshot from before an update,
+    applied after the next policy call), which is fine when updates and actions
+    alternate but lags by many updates when a rollout and a block of updates
+    alternate, as in PPO.
+    """
+    if not self.jaxcfg.enable_policy:
+      return
+    with self.policy_lock:
+      if self.pending_sync:
+        jax.tree.map(lambda x: x.delete(), self.pending_sync)
+        self.pending_sync = None
+      jax.tree.map(lambda x: x.delete(), self.policy_params)
+      policy_params = {k: self.params[k].copy() for k in self.policy_keys}
+      self.policy_params = internal.move(
+          policy_params, self.policy_params_sharding)
+
   def _take_outs(self, outs):
     outs = jax.tree.map(lambda x: x.__array__(), outs)
     outs = jax.tree.map(

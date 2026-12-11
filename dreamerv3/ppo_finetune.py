@@ -438,23 +438,32 @@ def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
     mb = config.ppo.minibatch
     if mb:
       flat = {k: v.reshape(-1, *v.shape[2:]) for k, v in data.items()}
-    for _ in range(config.ppo.epochs if config.ppo.learn else 0):
-      if mb:
-        perm = rng.permutation(args.envs * T)
-        for start in range(0, len(perm) - mb + 1, mb):
-          idx = perm[start: start + mb]
-          batch = make_batch({
-              k: v[idx].reshape(B, mb // B, *v.shape[1:])
-              for k, v in flat.items()})
-          carry, _, mets = agent.train(carry, batch)
-          train_agg.add(mets, prefix='train')
-        continue
-      perm = rng.permutation(args.envs)
-      for start in range(0, args.envs, B):
-        idx = perm[start: start + B]
-        batch = make_batch({k: v[idx] for k, v in data.items()})
-        carry, _, mets = agent.train(carry, batch)
-        train_agg.add(mets, prefix='train')
+    def minibatches():
+      for _ in range(config.ppo.epochs if config.ppo.learn else 0):
+        if mb:
+          perm = rng.permutation(args.envs * T)
+          for start in range(0, len(perm) - mb + 1, mb):
+            idx = perm[start: start + mb]
+            yield make_batch({
+                k: v[idx].reshape(B, mb // B, *v.shape[1:])
+                for k, v in flat.items()})
+        else:
+          perm = rng.permutation(args.envs)
+          for start in range(0, args.envs, B):
+            idx = perm[start: start + B]
+            yield make_batch({k: v[idx] for k, v in data.items()})
+
+    first = {}
+    for n, batch in enumerate(minibatches()):
+      carry, _, mets = agent.train(carry, batch)
+      train_agg.add(mets, prefix='train')
+      if n == 1:  # Metrics arrive one call late: these are the first update's.
+        first = mets
+    # The agent copies the trained parameters to the acting copy lazily (from
+    # a snapshot taken before an update, applied after the next action), which
+    # lags by a whole iteration here. Sync it so the next rollout is on-policy.
+    if config.ppo.learn:
+      agent.sync_policy()
 
     val = roll['ppo_val'][:, :T][valid]
     retv = ret[valid]
@@ -465,6 +474,9 @@ def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
         'value_mean': val.mean(),
         'explained_var': 1 - np.var(retv - val) / max(np.var(retv), 1e-8),
         'adv_raw_std': std,
+        # The first update of an iteration is on-policy: both should be ~0.
+        **{f'first_{k}': first[f'ppo/{v}'] for k, v in (
+            ('kl', 'approx_kl'), ('clipfrac', 'clipfrac')) if f'ppo/{v}' in first},
     }, prefix='ppo')
     logger.write()
 
