@@ -9,18 +9,19 @@ Writes <out>_scores.png and <out>_difference.png.
      each arm against total environment steps, with error bars of --band
      standard deviations. A branch point is drawn with its own marker and a
      dotted line at its checkpoint step.
-  2. difference: each arm's evaluation score minus the Dreamer score at the same
-     total steps, for every branch point.
+  2. difference: each arm's evaluation score minus the original Dreamer run's
+     score at the same total steps, for every branch point.
 
 The Dreamer curve of plot 1 is SWEEP_DIR/seed<N>/dreamer/eval.jsonl if the run
 evaluated (run.eval_every > 0), otherwise its training episode scores
 (scores.jsonl) averaged in windows of --bin steps; the legend says which.
 
-The Dreamer score of plot 2 is the `continue` arm of the same checkpoint: the
-same weights and the same evaluation protocol as the other arms, so the
-difference is paired. Replicates of an arm are compared with the mean of the
-`continue` replicates of their seed; the error bars are the spread across
-seeds (across replicates if there is only one seed).
+The Dreamer reference of plot 2 is the same original run, seed by seed: an arm
+branched from seed N's Dreamer run is compared with seed N's curve,
+interpolated at the arm's total steps. If that curve is the training episode
+scores, it is a different measurement from the arms' evaluations (and noisier),
+so use a wider --bin to smooth it. The error bars are the spread across seeds
+(across replicates if there is only one seed).
 """
 
 import argparse
@@ -43,11 +44,12 @@ def read_rows(path, key):
   return [(r['step'], r[key]) for r in rows if key in r and 'step' in r]
 
 
-def dreamer_curve(sweep, bin_steps):
-  """Mean and spread over seeds of the Dreamer run; (x, mean, spread, label)."""
-  curves = []
+def dreamer_curves(sweep, bin_steps):
+  """The original Dreamer run of every seed: ({seed: (steps, scores)}, label)."""
+  curves = {}
   label = None
   for logdir in sorted(sweep.glob('seed*/dreamer')):
+    seed = int(logdir.parent.name[len('seed'):])
     evals = logdir / 'eval.jsonl'
     scores = logdir / 'scores.jsonl'
     if evals.exists() and read_rows(evals, 'eval/score'):
@@ -62,17 +64,21 @@ def dreamer_curve(sweep, bin_steps):
     steps, vals = (np.array(x, float) for x in zip(*rows))
     if 'evaluation' not in label:  # Average episodes within windows.
       idx = (steps // bin_steps).astype(int)
-      xs = np.array([steps[idx == i].mean() for i in np.unique(idx)])
-      vals = np.array([vals[idx == i].mean() for i in np.unique(idx)])
-      steps = xs
-    curves.append((steps, vals))
-  if not curves:
-    return None
-  grid = np.unique(np.concatenate([c[0] for c in curves]))
+      steps, vals = (
+          np.array([x[idx == i].mean() for i in np.unique(idx)])
+          for x in (steps, vals))
+    curves[seed] = (steps, vals)
+  return curves, label
+
+
+def dreamer_mean(curves):
+  """Mean and spread over seeds on the union of their steps."""
+  grid = np.unique(np.concatenate([c[0] for c in curves.values()]))
   stack = np.array([
-      np.interp(grid, s, v, left=np.nan, right=np.nan) for s, v in curves])
+      np.interp(grid, s, v, left=np.nan, right=np.nan)
+      for s, v in curves.values()])
   spread = np.nanstd(stack, 0) if len(curves) > 1 else 0 * grid
-  return grid, np.nanmean(stack, 0), spread, label
+  return grid, np.nanmean(stack, 0), spread
 
 
 def style_axes(ax):
@@ -112,9 +118,9 @@ def main():
 
   # Plot 1: the Dreamer run, with the branch points on top.
   fig, ax = plt.subplots(figsize=(9, 5))
-  dreamer = dreamer_curve(sweep, args.bin)
-  if dreamer:
-    x, mean, spread, label = dreamer
+  curves, label = dreamer_curves(sweep, args.bin)
+  if curves:
+    x, mean, spread = dreamer_mean(curves)
     ax.plot(x, mean, color='k', lw=1.5, alpha=0.8, label=label)
     ax.fill_between(x, mean - args.band * spread, mean + args.band * spread,
                     color='k', alpha=0.1, linewidth=0)
@@ -149,10 +155,9 @@ def main():
   fig.savefig(path, dpi=150)
   print('Saved', path)
 
-  # Plot 2: each arm minus the Dreamer (`continue`) arm of the same checkpoint.
-  others = [a for a in arms if a != 'continue']
-  if 'continue' not in arms or not others:
-    print('Difference plot needs the continue arm and at least one other arm.',
+  # Plot 2: each arm minus the original Dreamer run of the same seed.
+  if not curves:
+    print('Difference plot needs seed*/dreamer/{eval,scores}.jsonl.',
           file=sys.stderr)
   else:
     fig2, ax2 = plt.subplots(figsize=(9, 5))
@@ -160,31 +165,28 @@ def main():
     for (rank, pruns), marker in zip(points.items(), MARKERS * 4):
       grid = grid_for(pruns, every)
       start = np.mean([r['checkpoint_step'] for r in pruns])
-      ref = {}
-      for seed in seeds:
-        cur = [interp(r, grid) for r in pruns
-               if r['arm'] == 'continue' and r['trunk_seed'] == seed]
-        if cur:
-          ref[seed] = np.mean(cur, 0)
-      for arm in others:
+      for arm in arms:
         by_seed = defaultdict(list)
         for r in pruns:
-          if r['arm'] == arm and r['trunk_seed'] in ref:
-            by_seed[r['trunk_seed']].append(
-                interp(r, grid) - ref[r['trunk_seed']])
+          if r['arm'] == arm and r['trunk_seed'] in curves:
+            steps, vals = curves[r['trunk_seed']]
+            # Beyond the curve's last window the last value is held.
+            ref = np.interp(start + grid, steps, vals)
+            by_seed[r['trunk_seed']].append(interp(r, grid) - ref)
         if not by_seed:
           continue
         mean, spread, _ = aggregate(by_seed)
-        label, color = STYLE[arm]
+        label_, color = STYLE[arm]
         ax2.errorbar(
             start + grid, mean, yerr=args.band * spread, color=color,
             marker=marker, ms=4, lw=1.5, capsize=2, alpha=0.9,
-            label=f'{label}, branch at {start:,.0f}')
+            label=f'{label_}, branch at {start:,.0f}')
         table.append((start, arm, mean[-1], spread[-1]))
     ax2.axhline(0, color='k', lw=0.8, alpha=0.5)
     ax2.set_xlabel('total env steps')
-    ax2.set_ylabel('score - Dreamer score (same checkpoint)')
-    ax2.set_title(f'Difference from Dreamer ({note})', fontsize=10)
+    ax2.set_ylabel('score - original Dreamer run')
+    ax2.set_title(f'Difference from the original Dreamer run ({note})',
+                  fontsize=10)
     style_axes(ax2)
     ax2.legend(fontsize=7, frameon=False, loc='center left',
                bbox_to_anchor=(1.01, 0.5))
@@ -193,8 +195,8 @@ def main():
     fig2.savefig(path, dpi=150)
     print('Saved', path)
     print(f'\n{"branch":>9} {"arm":<11} final difference (mean +- std)')
-    for start, arm, m, s in table:
-      print(f'{start:>9,.0f} {arm:<11} {m:>7.2f} +- {s:.2f}')
+    for start, arm, m, sd in table:
+      print(f'{start:>9,.0f} {arm:<11} {m:>7.2f} +- {sd:.2f}')
 
   if args.show:
     plt.show()

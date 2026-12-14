@@ -143,6 +143,10 @@ def run_seed(args, seed, env):
         '--run.num_ckpts', str(args.num_ckpts),
         '--run.keep_ckpts', str(args.num_ckpts + 1),  # also keep step 0
         '--logger.outputs', 'jsonl',
+        # Same evaluation protocol as the stage 2 arms (dreamer/eval.jsonl).
+        '--run.eval_every', str(args.eval_every),
+        '--run.eval_episodes', str(args.eval_episodes),
+        '--run.eval_envs', str(args.eval_envs),
     ]
     if run(cmd, env, args.dry_run):
       return False

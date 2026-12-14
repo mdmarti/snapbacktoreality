@@ -60,7 +60,8 @@
 #                   continue arm trains Dreamer for DREAMER_STEPS - s steps, so
 #                   branching from every checkpoint is expensive.
 #   MAX_BRANCH_STEPS  cap on the steps of one branch (default: none)
-#   EVAL_EVERY      steps between evaluations of every arm (default: 10000)
+#   EVAL_EVERY      steps between evaluations of every arm and of the stage 1
+#                   Dreamer run, all with the same protocol (default: 10000)
 #   EVAL_EPISODES   episodes per evaluation (default: 20)
 #   EVAL_ENVS       parallel evaluation envs (default: 4)
 #   PPO_ENVS        parallel envs of the PPO arms, multiple of the batch size
@@ -154,6 +155,11 @@ else
 		--run.num_ckpts "$num_ckpts"
 		--run.keep_ckpts "$((num_ckpts + 1))"  # +1: also keep the step-0 checkpoint
 		--logger.outputs jsonl
+		# The same evaluation protocol as every stage 2 arm, so the Dreamer run
+		# is directly comparable with them (written to dreamer/eval.jsonl).
+		--run.eval_every "$eval_every"
+		--run.eval_episodes "$eval_episodes"
+		--run.eval_envs "$eval_envs"
 	)
 	RUN_STR="$root/dreamerv3/main.py ${DREAMER_ARGS[@]}"
 	echo "$RUN_STR"
