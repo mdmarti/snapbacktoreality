@@ -37,7 +37,8 @@ the checkpoint. Each iteration collects `batch_length` steps from every one of
 each PPO minibatch consists of `batch_size` environments. With
 `--ppo.minibatch N` (a multiple of `batch_size`) it instead consists of N steps
 shuffled across all environments and time points (the loss only uses cached
-latents, so no trajectory structure is needed).
+latents, so no trajectory structure is needed). `--ppo.normadv False` uses raw
+advantages instead of standardising them over each batch.
 """
 
 import collections
@@ -250,7 +251,7 @@ def parse_config(argv=None, base=None):
       ppo=dict(
           iters=1000, epochs=4, clip=0.2, ent=3e-4, gamma=0.0, lam=0.95,
           save_every=50, learn=True, critic=False, vf=1.0, checkpoints=True,
-          minibatch=0),
+          minibatch=0, normadv=True),
   ).parse_known(argv)
   if base is None and parsed.base:
     base = yaml.YAML(typ='safe').load(elements.Path(parsed.base).read())
@@ -418,7 +419,10 @@ def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
         roll['ppo_val'], gamma, config.ppo.lam)
     valid = ~roll['is_last'][:, :T]
     mean, std = adv[valid].mean(), adv[valid].std()
-    adv = np.where(valid, (adv - mean) / (std + 1e-8), 0.0)
+    if config.ppo.normadv:
+      adv = np.where(valid, (adv - mean) / (std + 1e-8), 0.0)
+    else:  # Raw advantages, like Dreamer's own actor (its advnorm is off).
+      adv = np.where(valid, adv, 0.0)
     # Steps without an action have meaningless returns; use the prediction so
     # they cannot affect value statistics or targets.
     ret = np.where(valid, ret, roll['ppo_val'][:, :T])
