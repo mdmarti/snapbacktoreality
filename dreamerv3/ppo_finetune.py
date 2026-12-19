@@ -39,9 +39,15 @@ each PPO minibatch consists of `batch_size` environments. With
 shuffled across all environments and time points (the loss only uses cached
 latents, so no trajectory structure is needed). `--ppo.normadv False` uses raw
 advantages instead of standardising them over each batch.
+
+Convergence: with `--ppo.patience P` (needs run.eval_every) training stops
+early once P consecutive evaluations fail to beat the best moving average of
+the evaluation score (`--ppo.window` evaluations, default 3; improvement threshold
+`--ppo.min_delta`) - see embodied.run.Plateau. `--ppo.iters` is then the cap.
 """
 
 import collections
+import json
 import pathlib
 import sys
 from functools import partial as bind
@@ -251,7 +257,7 @@ def parse_config(argv=None, base=None):
       ppo=dict(
           iters=1000, epochs=4, clip=0.2, ent=3e-4, gamma=0.0, lam=0.95,
           save_every=50, learn=True, critic=False, vf=1.0, checkpoints=True,
-          minibatch=0, normadv=True),
+          minibatch=0, normadv=True, patience=0, min_delta=0.0, window=3),
   ).parse_known(argv)
   if base is None and parsed.base:
     base = yaml.YAML(typ='safe').load(elements.Path(parsed.base).read())
@@ -383,13 +389,19 @@ def run(config):
 
   evaluator = embodied.run.make_evaluator(
       bind(dmain.make_env, config), args, parallel=not args.debug)
+  plateau = None
+  if config.ppo.patience:
+    assert evaluator, 'ppo.patience needs run.eval_every > 0'
+    plateau = embodied.run.Plateau(
+        config.ppo.patience, config.ppo.min_delta, config.ppo.window)
   if evaluator:
-    embodied.run.log_evaluation(logger, evaluator, agent)
+    result = embodied.run.log_evaluation(logger, evaluator, agent)
+    plateau and plateau(result['score'])  # The baseline.
 
   print('Start PPO loop')
   try:
     _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
-          cp, make_batch, gamma, evaluator)
+          cp, make_batch, gamma, evaluator, plateau)
   finally:
     driver.close()
     evaluator and evaluator.close()
@@ -397,13 +409,15 @@ def run(config):
 
 
 def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
-          cp, make_batch, gamma, evaluator=None):
+          cp, make_batch, gamma, evaluator=None, plateau=None):
   args = config.run
   B, T = config.batch_size, config.batch_length
   step = logger.step
   if evaluator:
     should_eval = embodied.run.EveryNSteps(args.eval_every, step)
     last_eval = int(step)
+  reason = f'reached ppo.iters ({config.ppo.iters})'
+  it = -1
   for it in range(config.ppo.iters):
     rounds = T + 1 - len(bufs[0])
     driver(policy, steps=rounds * args.envs)
@@ -486,7 +500,12 @@ def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
 
     if evaluator and should_eval(step):
       last_eval = int(step)
-      embodied.run.log_evaluation(logger, evaluator, agent)
+      result = embodied.run.log_evaluation(logger, evaluator, agent)
+      if plateau and plateau(result['score']):
+        reason = (f'converged: no improvement over {plateau.best:.2f} in the '
+                  f'last {plateau.patience} evaluations')
+        print(f'{reason} (iteration {it + 1})')
+        break
 
     if config.ppo.checkpoints and (it + 1) % config.ppo.save_every == 0:
       cp.save()
@@ -495,6 +514,12 @@ def _loop(config, agent, driver, policy, bufs, carry, train_agg, rng, logger,
     embodied.run.log_evaluation(logger, evaluator, agent)
   if config.ppo.checkpoints:
     cp.save()
+  # Written last: its presence means the run finished (same file as the
+  # imagination stage, see dreamerv3/imag_finetune.py).
+  (pathlib.Path(str(config.logdir)) / 'stage.json').write_text(json.dumps(dict(
+      iterations=it + 1, env_step=int(step),
+      best_score=plateau.best if plateau else None,
+      reason=reason), indent=2))
 
 
 def f32np(x):

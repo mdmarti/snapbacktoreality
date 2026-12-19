@@ -156,10 +156,11 @@ def make_agent(config):
   ))
 
 
-def make_logger(config):
+def make_logger(config, multiplier=None):
   step = elements.Counter()
   logdir = config.logdir
-  multiplier = config.env.get(config.task.split('_')[0], {}).get('repeat', 1)
+  if multiplier is None:  # Logged steps are env steps, counting action repeat.
+    multiplier = config.env.get(config.task.split('_')[0], {}).get('repeat', 1)
   outputs = []
   outputs.append(elements.logger.TerminalOutput(config.logger.filter, 'Agent'))
   for output in config.logger.outputs:

@@ -1,3 +1,4 @@
+import bisect
 import collections
 from functools import partial as bind
 
@@ -6,6 +7,29 @@ import embodied
 import numpy as np
 
 from . import evaluator as evallib
+
+
+class AtSteps:
+  """True once when the step reaches each of the given steps.
+
+  `steps` is a comma or space separated string such as "50000,1e5". Steps the
+  run is already past at the first call (a resumed run) are skipped.
+  """
+
+  def __init__(self, steps):
+    parts = str(steps).replace(',', ' ').split()
+    self.steps = sorted({int(float(x)) for x in parts})
+    self.next = None
+
+  def __call__(self, step):
+    step = int(step)
+    if self.next is None:
+      self.next = bisect.bisect_right(self.steps, step)
+    fired = False
+    while self.next < len(self.steps) and step >= self.steps[self.next]:
+      self.next += 1
+      fired = True
+    return fired
 
 
 def train(make_agent, make_replay, make_env, make_stream, make_logger, args):
@@ -27,7 +51,13 @@ def train(make_agent, make_replay, make_env, make_stream, make_logger, args):
   should_train = elements.when.Ratio(args.train_ratio / batch_steps)
   should_log = embodied.LocalClock(args.log_every)
   should_report = embodied.LocalClock(args.report_every)
-  if args.num_ckpts:
+  if args.get('ckpt_steps'):
+    # Step-based: a checkpoint when the run reaches each of the given steps.
+    should_save = AtSteps(args.ckpt_steps)
+    assert args.keep_ckpts > len(should_save.steps), (
+        f'run.keep_ckpts ({args.keep_ckpts}) must exceed the number of '
+        f'run.ckpt_steps ({len(should_save.steps)}), or checkpoints are deleted')
+  elif args.num_ckpts:
     # Step-based: num_ckpts checkpoints spread evenly over the whole run.
     should_save = elements.when.Every(
         max(1, int(args.steps) // args.num_ckpts), initial=False)

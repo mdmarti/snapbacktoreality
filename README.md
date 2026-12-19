@@ -173,6 +173,35 @@ submissions with `BRANCH_STEPS` or `ARMS` if needed (finished branches are
 skipped). `scripts/crafter_dreamer_then_ppo.sh` is a simpler single-run version
 (Dreamer, then PPO from its final checkpoint).
 
+**Chained experiments.** Three launchers, run on the login node, submit the whole
+pipeline as chained job arrays (one task per seed; task *i* of each job waits
+for task *i* of the previous one, `--dependency=aftercorr`): Dreamer for 350k
+steps on a GPU, with checkpoints at exactly the steps you choose
+(`run.ckpt_steps`), then the branches on CPUs only, since PPO on the real
+environment waits for environment steps and leaves a GPU idle (the cluster
+cancels jobs using under 50% of a GPU). `BRANCH_STEPS` is required:
+
+```sh
+export BRANCH_STEPS="50000 100000 150000 200000 250000"
+scripts/exp1_ppo_plateau.sh        # PPO actor+critic from each branch point, until the score plateaus
+scripts/exp2_ppo_fixed_budget.sh   # the same, each branch to 350k total Dreamer + PPO env steps
+scripts/exp3_imag_then_ppo.sh      # imagination refinement, then real-world PPO, each stage until plateau
+```
+
+Each prints the job ids; the options (`DREAMER_DIR` to reuse trained Dreamer
+runs, `ARRAY`, `AFTER=<job id>` to run the experiments one after another,
+resources, `PPO_FLAGS`, plateau settings, `DRY_RUN=1` to only print the `sbatch`
+commands) are documented at the top of each launcher and of
+`scripts/exp_common.sh`. Run the experiments one after another (`AFTER`) or
+give them different `OVERLAY_OFFSET`s (with overlay copies for those indices):
+the read-write container overlay is one copy per array index and cannot be
+shared by jobs that run at the same time.
+A branch's `branch.json` records why and at which step it stopped. Under the
+launchers, `scripts/ppo_finetune_checkpoints.sh` (`STAGES`, `CKPT_STEPS`,
+`PLATEAU`) and `scripts/imag_then_ppo.sh` do the work, calling
+`ppo_finetune_checkpoints.py --until_plateau` and
+`imag_then_ppo.py --branch_steps`.
+
 Output layout, for seed `N`:
 
 ```

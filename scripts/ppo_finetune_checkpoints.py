@@ -14,6 +14,11 @@ number of environment steps:
                policy and the value head
   ppo          B: as ppo_critic but with the value head frozen (not a default)
 
+With --until_plateau (PPO arms only) a branch does not end at the Dreamer run's
+total but when its evaluation score stops improving (--patience, --window and
+--min_delta, see embodied.run.Plateau), or after --max_branch_steps (required,
+the cap). The branch's branch.json then records why it stopped.
+
 Every arm is run `--replicates` times with different random seeds, and every arm
 is evaluated with the same protocol (embodied/run/evaluator.py): at the branch
 point, every --eval_every steps, and at the end, on --eval_episodes complete
@@ -125,6 +130,21 @@ def select_branch_points(ckpts, steps):
   return sorted(chosen.values(), key=lambda c: (c[0], c[1].name))
 
 
+def check_branch_points(ckpts, steps, max_gap=None):
+  """Prints which checkpoint each requested step maps to; exits if too far.
+
+  A step far from every checkpoint usually means the Dreamer run did not save
+  checkpoints where the sweep expects them (see run.ckpt_steps).
+  """
+  for want in steps or []:
+    got = min(ckpts, key=lambda c: abs(c[0] - want))[0]
+    print(f'branch step {want:,.0f} -> checkpoint at step {got:,}')
+    if max_gap is not None and abs(got - want) > max_gap:
+      sys.exit(f'The nearest checkpoint to step {want:,.0f} is at {got:,}, '
+               f'more than --max_step_gap {max_gap:,.0f} away. Checkpoints '
+               f'exist at: {[c[0] for c in ckpts]}')
+
+
 def branch_seed(trunk_seed, replicate):
   return trunk_seed + 1000 * (replicate + 1)
 
@@ -213,6 +233,20 @@ def main():
                   'here. Default: the last step the run logged.')
   ap.add_argument('--max_branch_steps', type=float, default=None,
                   help='cap on the steps of one branch (after its checkpoint)')
+  ap.add_argument('--max_step_gap', type=float, default=None,
+                  help='exit if a --branch_steps entry is farther than this '
+                  'from its nearest checkpoint (default: no check)')
+  ap.add_argument('--until_plateau', action='store_true',
+                  help='PPO arms: train until the evaluation score plateaus '
+                  'instead of to --total_steps; --max_branch_steps is the cap')
+  ap.add_argument('--patience', type=int, default=5,
+                  help='--until_plateau: evaluations without improvement '
+                  'before stopping (default 5)')
+  ap.add_argument('--min_delta', type=float, default=0.0,
+                  help='--until_plateau: improvement that counts (default 0)')
+  ap.add_argument('--window', type=int, default=3,
+                  help='--until_plateau: evaluations averaged before '
+                  'comparing (default 3)')
   ap.add_argument('--eval_every', type=float, default=10000,
                   help='steps between evaluations (default 10000)')
   ap.add_argument('--eval_episodes', type=int, default=20,
@@ -246,11 +280,23 @@ def main():
         f'The continue arm needs the Dreamer replay buffer {dreamer}/replay, '
         'which is missing. Copy it over, or drop that arm with --arms.')
 
+  if args.until_plateau:
+    if set(args.arms) - {'ppo', 'ppo_critic'}:
+      sys.exit('--until_plateau only applies to the PPO arms (ppo, ppo_critic); '
+               f'got --arms {" ".join(args.arms)}')
+    if not args.max_branch_steps:
+      sys.exit('--until_plateau needs --max_branch_steps, the cap on the '
+               'steps of one branch')
+
   ckpts = list_checkpoints(dreamer)
-  total = int(args.total_steps) if args.total_steps else max(
-      logged_total_steps(dreamer), ckpts[-1][0])
+  check_branch_points(ckpts, args.branch_steps, args.max_step_gap)
   points = select_branch_points(ckpts, args.branch_steps)
-  points = [(s, p) for s, p in points if total - s > 0]
+  if args.until_plateau:
+    total = None  # Branches end by plateau (or at the cap), not at a total.
+  else:
+    total = int(args.total_steps) if args.total_steps else max(
+        logged_total_steps(dreamer), ckpts[-1][0])
+    points = [(s, p) for s, p in points if total - s > 0]
   eval_every = int(args.eval_every)
 
   # Heavy imports only now, so --help is quick. Used to size the PPO runs.
@@ -270,8 +316,11 @@ def main():
       *evalflags, *ppo_flags]
 
   print(f'Dreamer run: {dreamer}')
-  print(f'Total steps: {total}; {len(points)} branch points x '
-        f'{len(args.arms)} arms x {args.replicates} replicates')
+  ending = (f'until plateau (patience {args.patience}, window {args.window}, '
+            f'cap {int(args.max_branch_steps):,} steps)' if args.until_plateau
+            else f'total steps: {total}')
+  print(f'{len(points)} branch points x {len(args.arms)} arms x '
+        f'{args.replicates} replicates, {ending}')
   # The size of a PPO iteration and its updates do not depend on the
   # checkpoint, so the config is read once (--ckpt only has to be non-empty).
   probe = ppo_finetune.parse_config([
@@ -282,9 +331,12 @@ def main():
   warmup = probe.agent.opt.warmup
   jobs = []
   for step, path in points:
-    budget = total - step
-    if args.max_branch_steps:
-      budget = min(budget, int(args.max_branch_steps))
+    if args.until_plateau:
+      budget = int(args.max_branch_steps)  # The cap.
+    else:
+      budget = total - step
+      if args.max_branch_steps:
+        budget = min(budget, int(args.max_branch_steps))
     iters = max(1, round(budget / per_iter))
     for rep in range(args.replicates):
       for arm in args.arms:
@@ -326,9 +378,14 @@ def main():
           sys.executable, str(root / 'dreamerv3' / 'ppo_finetune.py'),
           '--base', str(config_file), '--ckpt', str(job['ckpt']),
           '--logdir', str(branch), '--seed', str(job['seed']),
-          '--ppo.iters', str(job['iters']), *ARM_FLAGS[arm], *ppo_flags]
+          '--ppo.iters', str(job['iters']),
+          *(['--ppo.patience', str(args.patience),
+             '--ppo.min_delta', str(args.min_delta),
+             '--ppo.window', str(args.window)] if args.until_plateau else []),
+          *ARM_FLAGS[arm], *ppo_flags]
     print(f'[{n}/{len(jobs)}] {name}: step {job["ckpt_step"]} -> '
-          f'{steps_goal}', flush=True)
+          f'{steps_goal}' + (' (cap, until plateau)' if args.until_plateau
+                            else ''), flush=True)
     if args.dry_run:
       print('  $', shlex.join(cmd))
       return
@@ -341,7 +398,8 @@ def main():
         arm=arm, description=ARMS[arm], checkpoint=job['ckpt_name'],
         checkpoint_step=job['ckpt_step'], total_steps=steps_goal,
         budget=job['budget'], replicate=job['replicate'], seed=job['seed'],
-        trunk_seed=args.seed, eval_every=eval_every,
+        trunk_seed=args.seed, until_plateau=args.until_plateau,
+        eval_every=eval_every,
         eval_episodes=args.eval_episodes, eval_envs=args.eval_envs,
         status='running', command=cmd)
     meta_file.write_text(json.dumps(meta, indent=2))
@@ -354,6 +412,11 @@ def main():
     meta['seconds'] = round(time.time() - start)
     if code == 0:
       meta['status'] = 'done'
+      stage_file = branch / 'stage.json'  # Written by ppo_finetune.
+      if args.until_plateau and stage_file.exists():
+        meta['stopped'] = json.loads(stage_file.read_text())
+        print(f'  {name}: {meta["stopped"]["reason"] or "reached the cap"} '
+              f'(env step {meta["stopped"]["env_step"]:,})', flush=True)
       if arm == 'continue':  # Only links of the Dreamer run's files.
         shutil.rmtree(branch / 'replay', ignore_errors=True)
         shutil.rmtree(branch / 'ckpt', ignore_errors=True)

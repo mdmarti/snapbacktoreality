@@ -91,6 +91,37 @@ class EveryNSteps:
     return False
 
 
+class Plateau:
+  """Detects when a stream of evaluation scores has stopped improving.
+
+  The score is smoothed with a moving average over the last `window`
+  evaluations (evaluations are noisy). An evaluation counts as an improvement
+  when that average exceeds the best average so far by more than `min_delta`.
+  The call returns True once `patience` consecutive evaluations were not
+  improvements. Feed it the baseline evaluation too, so a policy that only gets
+  worse is stopped as well.
+  """
+
+  def __init__(self, patience, min_delta=0.0, window=1):
+    assert patience >= 1 and window >= 1, (patience, window)
+    self.patience = patience
+    self.min_delta = min_delta
+    self.window = window
+    self.scores = []
+    self.best = -np.inf
+    self.since = 0
+
+  def __call__(self, score):
+    self.scores.append(float(score))
+    smooth = float(np.mean(self.scores[-self.window:]))
+    if smooth > self.best + self.min_delta:
+      self.best = smooth
+      self.since = 0
+    else:
+      self.since += 1
+    return self.since >= self.patience
+
+
 def make_evaluator(make_env, args, parallel):
   """Builds the Evaluator for `args.run`-style settings, or None if disabled.
 

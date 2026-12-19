@@ -35,7 +35,10 @@
 # "" as dreamer_dir to train while still giving an outdir.
 #
 # Environment variables (all optional; sbatch passes them through):
-#   PLATFORM        jax platform: cuda or cpu (default: cuda)
+#   PLATFORM        jax platform: cuda or cpu (default: cuda). With cpu the
+#                   container is started without --nv, for jobs submitted with
+#                   --gres=gpu:0. Add "--jax.compute_dtype float32" to PPO_FLAGS
+#                   (bfloat16 is slow on a CPU).
 #   CONFIGS         config blocks for stage 1 (default: crafter)
 #   EXTRA_CONFIGS   extra config blocks appended after CONFIGS, e.g. "size12m"
 #                   or "debug" for a quick smoke test
@@ -44,6 +47,26 @@
 #                   the total each PPO fine-tune finishes at: a checkpoint at
 #                   step s is fine-tuned for DREAMER_STEPS - s steps. When
 #                   reusing a trained dreamer_dir, set it to that run's steps.
+#   STAGES          which stages to run: "dreamer" (train DreamerV3 only),
+#                   "branch" (only the branches, from dreamer_dir, or from
+#                   outdir/seed<N>/dreamer trained by an earlier job), or both
+#                   (default: "dreamer branch"). Lets a GPU job train Dreamer
+#                   and a CPU-only job run the branches, see scripts/exp*.sh.
+#   CKPT_STEPS      save the Dreamer checkpoints at exactly these env steps,
+#                   comma separated, e.g. "50000,100000,150000" (instead of
+#                   NUM_CKPTS evenly spaced ones); the step-0 checkpoint is
+#                   always kept, and so is one at DREAMER_STEPS, so that a
+#                   finished run is not trained further when re-submitted. Set
+#                   BRANCH_STEPS to the same steps.
+#   MAX_STEP_GAP    with CKPT_STEPS: stage 2 exits if a BRANCH_STEPS entry is
+#                   farther than this from its checkpoint (default: 1000)
+#   PLATEAU         1: the PPO arms train until their evaluation score stops
+#                   improving instead of to DREAMER_STEPS; MAX_BRANCH_STEPS is
+#                   then required, as the cap (default: 0)
+#   PATIENCE, WINDOW, MIN_DELTA   the plateau rule: stop after PATIENCE
+#                   evaluations in a row whose moving average (over WINDOW
+#                   evaluations) does not beat the best by MIN_DELTA
+#                   (defaults: 5, 3, 0)
 #   NUM_CKPTS       number of stage 1 checkpoints after step 0 (default: 10),
 #                   saved evenly by env step, one every DREAMER_STEPS /
 #                   NUM_CKPTS steps. The untrained step-0 checkpoint is kept
@@ -59,7 +82,8 @@
 #                   e.g. "0 100000 200000" (default: every checkpoint). The
 #                   continue arm trains Dreamer for DREAMER_STEPS - s steps, so
 #                   branching from every checkpoint is expensive.
-#   MAX_BRANCH_STEPS  cap on the steps of one branch (default: none)
+#   MAX_BRANCH_STEPS  cap on the steps of one branch (default: none; the cap
+#                   in PLATEAU mode)
 #   EVAL_EVERY      steps between evaluations of every arm and of the stage 1
 #                   Dreamer run, all with the same protocol (default: 10000)
 #   EVAL_EPISODES   episodes per evaluation (default: 20)
@@ -98,8 +122,9 @@ module purge
 
 mount_dir="${MOUNT_DIR:-/scratch/$USER}"
 root="${REPO_DIR:-$mount_dir/snapbacktoreality}"
+# Defines run_in_container, the overlay and image (edit scripts/cluster_env.sh).
+source "$root/scripts/cluster_env.sh"
 dreamer="${1:-}"
-seed="${SLURM_ARRAY_TASK_ID:-0}"
 dreamer="${dreamer//\{seed\}/$seed}"
 out="${2:-$mount_dir/ppo_ckpt_sweep}/seed${seed}"
 platform="${PLATFORM:-cuda}"
@@ -107,9 +132,27 @@ configs="${CONFIGS:-crafter}"
 extra="${EXTRA_CONFIGS:-}"
 dreamer_steps="${DREAMER_STEPS:-3.5e5}"
 num_ckpts="${NUM_CKPTS:-10}"
-if ! (( num_ckpts > 0 )); then
+ckpt_steps="${CKPT_STEPS:-}"
+if [[ -z "$ckpt_steps" ]] && ! (( num_ckpts > 0 )); then
 	echo "NUM_CKPTS must be a positive integer (got: $num_ckpts)" >&2
 	exit 1
+fi
+stages="${STAGES:-dreamer branch}"
+for stage in $stages; do
+	if [[ "$stage" != dreamer && "$stage" != branch ]]; then
+		echo "STAGES must be \"dreamer\", \"branch\" or both (got: $stages)" >&2
+		exit 1
+	fi
+done
+has_stage() { [[ " $stages " == *" $1 "* ]]; }
+plateau_flags=()
+if [[ "${PLATEAU:-0}" == 1 ]]; then
+	if [[ -z "${MAX_BRANCH_STEPS:-}" ]]; then
+		echo "PLATEAU=1 needs MAX_BRANCH_STEPS, the cap on the steps of one branch" >&2
+		exit 1
+	fi
+	plateau_flags=(--until_plateau --patience "${PATIENCE:-5}"
+		--window "${WINDOW:-3}" --min_delta "${MIN_DELTA:-0}")
 fi
 arms="${ARMS:-continue control ppo_critic}"
 replicates="${REPLICATES:-1}"
@@ -123,17 +166,7 @@ parallel="${PARALLEL:-1}"
 ppo_flags="${PPO_FLAGS:-}"
 dreamer_flags="${DREAMER_FLAGS:-}"
 
-OVERLAY="${OVERLAY:-$mount_dir/overlay_copies_dreamer/scene-torch-overlay-gpu-dreamer-${SLURM_ARRAY_TASK_ID}.ext3}"
-IMAGE="${IMAGE:-/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif}"
-
-# Run a command inside the container with the project's python environment.
-# this line in particular is for the nyu cluster, where all code need s to be run in specific containers
-run_in_container() {
-	singularity exec --nv --containall --fakeroot --cleanenv --bind="$mount_dir/trash":/tmp \
-		--overlay "$OVERLAY":rw \
-		"$IMAGE" \
-		/bin/bash -c "source /ext3/env.sh; export MUJOCO_GL=${MUJOCO_GL:-egl} PYOPENGL_PLATFORM=${PYOPENGL_PLATFORM:-egl}; $*"
-}
+[[ "$platform" == cpu ]] && use_gpu=0  # No GPU in the job: no --nv.
 
 mkdir -p "$out"
 echo "Seed: $seed"
@@ -143,6 +176,8 @@ if [[ -n "$dreamer" ]]; then
 	echo "Using trained Dreamer run, skipping stage 1: $dreamer"
 else
 	dreamer="$out/dreamer"
+fi
+if [[ -z "${1:-}" ]] && has_stage dreamer; then
 	echo "=== Stage 1: DreamerV3 ($configs $extra, $dreamer_steps steps) ==="
 	DREAMER_ARGS=(
 		--configs $configs $extra
@@ -152,8 +187,6 @@ else
 		--seed "$seed"
 		--logdir "$dreamer"
 		--run.steps "$dreamer_steps"
-		--run.num_ckpts "$num_ckpts"
-		--run.keep_ckpts "$((num_ckpts + 1))"  # +1: also keep the step-0 checkpoint
 		--logger.outputs jsonl
 		# The same evaluation protocol as every stage 2 arm, so the Dreamer run
 		# is directly comparable with them (written to dreamer/eval.jsonl).
@@ -161,9 +194,27 @@ else
 		--run.eval_episodes "$eval_episodes"
 		--run.eval_envs "$eval_envs"
 	)
+	if [[ -n "$ckpt_steps" ]]; then
+		# Exactly these steps, plus the last one: a finished run then resumes
+		# at its end (a re-submitted job returns at once) instead of from its
+		# last branch point. The step-0 checkpoint is kept too (+1).
+		all_steps=$(printf '%s\n' ${ckpt_steps//,/ } "$dreamer_steps" \
+			| awk '{ printf "%d\n", $1 }' | sort -n -u | paste -sd,)
+		n_ckpts=$(wc -w <<<"${all_steps//,/ }")
+		DREAMER_ARGS+=(--run.ckpt_steps "$all_steps"
+			--run.keep_ckpts "$((n_ckpts + 1))")
+	else
+		DREAMER_ARGS+=(--run.num_ckpts "$num_ckpts"
+			--run.keep_ckpts "$((num_ckpts + 1))")  # +1: also keep the step-0 checkpoint
+	fi
 	RUN_STR="$root/dreamerv3/main.py ${DREAMER_ARGS[@]}"
 	echo "$RUN_STR"
 	run_in_container python $RUN_STR
+fi
+
+if ! has_stage branch; then
+	echo "STAGES=$stages: done, not running the branches."
+	exit 0
 fi
 
 echo "=== Stage 2: branch each checkpoint of $dreamer into arms: $arms ==="
@@ -177,6 +228,8 @@ SWEEP_ARGS=(
 	--replicates "$replicates"
 	${branch_steps:+--branch_steps $branch_steps}
 	${max_branch_steps:+--max_branch_steps "$max_branch_steps"}
+	${ckpt_steps:+--max_step_gap "${MAX_STEP_GAP:-1000}"}
+	"${plateau_flags[@]}"
 	--eval_every "$eval_every"
 	--eval_episodes "$eval_episodes"
 	--eval_envs "$eval_envs"
